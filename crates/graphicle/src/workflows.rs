@@ -1,12 +1,13 @@
 //! Model-driven workflows over a frozen, authorized source view.
-use crate::db::params;
-use crate::{Error, Result, digest, id, integer, native, now, string};
+use crate::{Error, Result, digest, integer, native, now, string};
 use crate::{
     claims,
     jobs::{self, Job, Worker},
     memory, model, query,
-    store::{decode, one, rows, s},
+    store::{decode, s},
 };
+use graphicle_store::caches::{QueryCache, StoredVector, VectorIndex};
+use graphicle_store::query::ProjectSources;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -196,7 +197,7 @@ pub async fn extract(worker: &Worker, job: &Job) -> Result<Value> {
         "Extract concrete, reusable observations from the primary excerpt into the claims array. Include explicitly stated preferences, requirements, events and conditions. Each independent fact should be an atomic statement with its attribution and exact source quote. An empty prior_claims list means use ADD for new observations; it does not mean the source lacks facts. Unknown dates may stay null. Return an empty array only when the primary excerpt contains no supported reusable information. {}",
         graphicle_memory::semantic::INSTRUCTIONS
     );
-    let (snapshot, targets) = jobs::guarded_read(&worker.store, job, |db, p, repo| {
+    let (snapshot, targets) = jobs::read(&worker.store, job, |db, p, repo| {
         Ok((query::snapshot(db, repo, p)?, claims::current(db, repo, p)?))
     })?;
     let configuration =
@@ -314,7 +315,7 @@ pub async fn extract(worker: &Worker, job: &Job) -> Result<Value> {
                 &job.repository
             )?);
         }
-        let namespace = jobs::guarded_read(&worker.store, job, |_, p, _| {
+        let namespace = jobs::read(&worker.store, job, |_, p, _| {
             Ok(p.memory_scope().bind().map(str::to_owned))
         })?;
         let mut context = json!({"input":input,"instructions":instructions,"schema":schema});
@@ -323,8 +324,8 @@ pub async fn extract(worker: &Worker, job: &Job) -> Result<Value> {
         }
         let context_hash = digest(&context);
         let primary_id = s(doc, "id");
-        let exists = jobs::guarded_read(&worker.store, job, |db, p, _| {
-            Ok(one(db,"SELECT claim_ids FROM am_document_reads WHERE repository_id=? AND source_id=? AND source_sha=? AND model_key=? AND context_hash=? AND memory_namespace IS NOT DISTINCT FROM ?",params![job.repository,primary_id,s(doc,"sha256"),s(&job.payload,"model_key"),context_hash,p.memory_scope().bind()])?.is_some())
+        let exists = jobs::read(&worker.store, job, |db, p, _| {
+            Ok(graphicle_store_sql::job_admin::document_read_exists(db,&job.repository,primary_id,s(doc,"sha256"),s(&job.payload,"model_key"),&context_hash,p.memory_scope().bind())?)
         })?;
         if exists {
             reused += 1;
@@ -360,7 +361,7 @@ pub async fn extract(worker: &Worker, job: &Job) -> Result<Value> {
             .filter(|v| target_ids.contains(s(v, "id")))
             .cloned()
             .collect();
-        let result = jobs::guarded(&worker.store, job, |db, p, repo| {
+        let result = jobs::write(&worker.store, job, |db, p, repo| {
             let fresh = claims::current(db, repo, p)?;
             for target in &target_context {
                 if !fresh.iter().any(|t| {
@@ -390,17 +391,16 @@ pub async fn extract(worker: &Worker, job: &Job) -> Result<Value> {
             {
                 inherit_visibility(db, s(draft, "memory_id"), &snapshot.documents)?;
             }
-            db.execute(
-                "INSERT INTO am_document_reads(repository_id,source_id,source_sha,model_key,context_hash,claim_ids,created_at,memory_namespace) VALUES(?,?,?,?,?,?,?,?)",
-                params![
-                    job.repository,
-                    primary_id,
-                    s(doc, "sha256"),
-                    s(&job.payload, "model_key"),
-                    context_hash,
-                    result["drafts"].to_string(),
-                    now(),p.memory_scope().bind()
-                ],
+            graphicle_store_sql::job_admin::record_document_read(
+                db,
+                &job.repository,
+                primary_id,
+                s(doc, "sha256"),
+                s(&job.payload, "model_key"),
+                &context_hash,
+                &result["drafts"].to_string(),
+                &now(),
+                p.memory_scope().bind(),
             )?;
             Ok(result)
         })?;
@@ -416,19 +416,18 @@ fn inherit_visibility(
     memory_id: &str,
     documents: &[Value],
 ) -> Result<()> {
-    if let Some(mut row) = one(db, "SELECT * FROM repo_memories WHERE id=?", [memory_id])? {
+    if let Some(mut row) = graphicle_store_sql::memory::memory_row(db, memory_id)? {
         crate::memory_scope::conceal(&mut row);
         decode(&mut row, "data")?;
         visibility(&mut row["data"], documents);
-        db.execute(
-            "UPDATE repo_memories SET data=? WHERE id=?",
-            params![row["data"].to_string(), memory_id],
-        )?;
+        graphicle_store_sql::memory::set_memory_data(db, memory_id, &row["data"].to_string())?;
         let mut journal = row.clone();
         journal["data"] = json!(row["data"].to_string());
-        db.execute(
-            "UPDATE repo_memory_revisions SET data=? WHERE memory_id=? AND revision=?",
-            params![journal.to_string(), memory_id, row["revision"].as_i64()],
+        graphicle_store_sql::memory::set_revision_data(
+            db,
+            memory_id,
+            row["revision"].as_i64(),
+            &journal.to_string(),
         )?;
     }
     Ok(())
@@ -478,7 +477,7 @@ fn refresh_correction(document: &Value, operations: &Value, skipped: &[Value]) -
 }
 
 pub async fn refresh(worker: &Worker, job: &Job) -> Result<Value> {
-    let prepared = jobs::guarded_read(&worker.store, job, |db, p, repo| {
+    let prepared = jobs::read(&worker.store, job, |db, p, repo| {
         memory::prepare_refresh(db, repo, p, string(&job.payload, "memory_id", 100)?)
     })?;
     let contract = native("document.contract", json!({}))?;
@@ -519,7 +518,7 @@ pub async fn refresh(worker: &Worker, job: &Job) -> Result<Value> {
         }
         None => first?,
     };
-    jobs::guarded(&worker.store, job, |db, p, repo| {
+    jobs::write(&worker.store, job, |db, p, repo| {
         memory::propose_refresh(
             db,
             repo,
@@ -529,14 +528,15 @@ pub async fn refresh(worker: &Worker, job: &Job) -> Result<Value> {
     })
 }
 pub(crate) fn remaining_calls(worker: &Worker, job: &Job) -> Result<usize> {
-    jobs::guarded_read(&worker.store, job, |db, _, _| {
-        let used: usize = db.query_row(
-            "SELECT count(*) FROM am_call_reservations WHERE job_id=?",
-            [&job.id],
-            |r| r.get(0),
-        )?;
-        Ok((job.payload["max_calls"].as_u64().unwrap_or(4) as usize).saturating_sub(used))
-    })
+    jobs::read(&worker.store, job, |_, _, _| Ok(()))?;
+    use graphicle_store::ledger::ModelLedger;
+    let used = worker
+        .store
+        .model_ledger()
+        .reserved_totals(&job.id)
+        .map_err(jobs::edge)?
+        .calls;
+    Ok((jobs::limits(job).max_calls.saturating_sub(used)) as usize)
 }
 pub(crate) async fn semantic_rankings(
     worker: &Worker,
@@ -654,55 +654,36 @@ async fn semantic_rankings_role(
         "query_embedding"
     };
     let hashes:Vec<_>=questions.iter().map(|question|digest(&json!({"kind":role,"profile":key,"question":question,"principal":job.principal_hash,"source_state":job.payload["source_state"]}))).collect();
-    // Writes a cached-call record, so it takes the write path. The source
-    // passages and this scope's memory passages (`bind_passage`), and only
-    // this scope's cached query vectors (their hash names the credential too).
-    let (vectors, mut query_vectors) = jobs::guarded(&worker.store, job, |db, p, _| {
+    let (vectors, cached) = jobs::read(&worker.store, job, |db, p, _| {
         let mut vectors = BTreeMap::new();
-        for row in rows(
-            db,
-            "SELECT identity,source_sha,vector FROM am_vectors WHERE repository_id=? AND model_key=? AND (memory_namespace IS NOT DISTINCT FROM ? OR identity NOT LIKE 'memory:%')",
-            params![job.repository, key, p.memory_scope().bind()],
-        )? {
-            if valid.get(s(&row, "identity")) == Some(&s(&row, "source_sha")) {
-                vectors.insert(
-                    s(&row, "identity").to_string(),
-                    serde_json::from_str::<Vec<f64>>(s(&row, "vector"))?,
-                );
+        for row in db.passage_vectors(&job.repository, &key, p.memory_scope().bind())? {
+            if valid.get(row.identity.as_str()) == Some(&row.source_sha.as_str()) {
+                vectors.insert(row.identity, row.vector);
             }
         }
-        let mut queries = Vec::new();
-        for hash in &hashes {
-            let cached = one(
-                db,
-                "SELECT result FROM am_query_cache WHERE repository_id=? AND request_hash=? AND memory_namespace IS NOT DISTINCT FROM ?",
-                params![job.repository, hash, p.memory_scope().bind()],
-            )?;
-            let vector = if let Some(value) = cached {
-                db.execute(
-                    "INSERT INTO am_model_calls(id,repository_id,job_id,provider,model,request_hash,input_tokens,output_tokens,elapsed_ms,cached,created_at,memory_namespace) VALUES(?,?,?,?,?,?,?,?,?,?,?,(SELECT memory_namespace FROM am_jobs WHERE id=?3))",
-                    params![
-                        id(),
-                        job.repository,
-                        job.id,
-                        profile.protocol,
-                        profile.model,
-                        hash,
-                        0,
-                        0,
-                        0,
-                        1,
-                        now()
-                    ],
-                )?;
-                Some(serde_json::from_str::<Vec<f64>>(s(&value, "result"))?)
-            } else {
-                None
-            };
-            queries.push(vector);
-        }
-        Ok((vectors, queries))
+        let cached = db.cached_queries(&job.repository, &hashes, p.memory_scope().bind())?;
+        Ok((vectors, cached))
     })?;
+    let mut query_vectors: Vec<Option<Vec<f64>>> = cached
+        .iter()
+        .map(|hit| {
+            hit.as_ref()
+                .map(|result| serde_json::from_str::<Vec<f64>>(result).map_err(Error::from))
+                .transpose()
+        })
+        .collect::<Result<_>>()?;
+    let hits: Vec<String> = hashes
+        .iter()
+        .zip(&cached)
+        .filter(|(_, hit)| hit.is_some())
+        .map(|(hash, _)| hash.clone())
+        .collect();
+    if !hits.is_empty() {
+        jobs::write(&worker.store, job, |db, _, _| {
+            db.record_query_hits(&job.id, &job.repository, &profile.protocol, &profile.model, &hits)?;
+            Ok(())
+        })?;
+    }
     if vectors.is_empty() {
         return Ok(empty());
     }
@@ -721,20 +702,18 @@ async fn semantic_rankings_role(
         } else {
             worker.query_embeddings(job, profile, &inputs).await?
         };
-        jobs::guarded(&worker.store, job, |db, p, _| {
-            let scope = p.memory_scope().bind();
-            for (i, vector) in pending.iter().zip(batch.iter()) {
-                db.execute(
-                    "INSERT INTO am_query_cache(repository_id,request_hash,result,memory_namespace) VALUES(?,?,?,?) ON CONFLICT(repository_id,request_hash) DO UPDATE SET result=excluded.result WHERE am_query_cache.memory_namespace IS NOT DISTINCT FROM excluded.memory_namespace",
-                    params![job.repository, hashes[*i], serde_json::to_string(vector)?, scope],
-                )?;
-                query_vectors[*i] = Some(vector.clone());
-            }
-            // Each scope keeps its own newest 500: one namespace's questions
-            // never evict another's.
-            db.execute("DELETE FROM am_query_cache WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? AND rowid IN (SELECT rowid FROM am_query_cache WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? ORDER BY rowid DESC LIMIT ALL OFFSET 500)",params![job.repository,scope,job.repository,scope])?;
+        let entries: Vec<(String, String)> = pending
+            .iter()
+            .zip(batch.iter())
+            .map(|(i, vector)| Ok((hashes[*i].clone(), serde_json::to_string(vector)?)))
+            .collect::<Result<_>>()?;
+        jobs::write(&worker.store, job, |db, p, _| {
+            db.cache_queries(&job.repository, &entries, p.memory_scope().bind())?;
             Ok(())
         })?;
+        for (i, vector) in pending.iter().zip(batch.iter()) {
+            query_vectors[*i] = Some(vector.clone());
+        }
     }
     let mut result = Vec::new();
     for vector in query_vectors {
@@ -751,13 +730,13 @@ async fn semantic_rankings_role(
     Ok(result)
 }
 pub async fn recall(worker: &Worker, job: &Job) -> Result<Value> {
-    let mut snap = jobs::guarded(&worker.store, job, |db, p, repo| {
+    let mut snap = jobs::read(&worker.store, job, |db, p, repo| {
         query::snapshot(db, repo, p)
     })?;
     if job.payload["memory_retrieval"] == false {
         snap.memories.clear();
     }
-    let graph = jobs::guarded(&worker.store, job, |db, p, repo| {
+    let graph = jobs::read(&worker.store, job, |db, p, repo| {
         crate::graph::for_query(db, repo, p, &snap, &job.payload)
     })?;
     let question = string(&job.payload, "question", 8000)?;
@@ -769,7 +748,7 @@ pub async fn recall(worker: &Worker, job: &Job) -> Result<Value> {
     let mut rankings = crate::graph::add_rankings(&snap, graph.as_ref(), question, rankings)?;
     // `note_keys`: the notes were pinned at queue time, like a basic answer's.
     if crate::observer::KeyMode::parse(job.payload.get("note_keys"))?.is_some() {
-        let notes = jobs::guarded_read(&worker.store, job, |db, _, _| {
+        let notes = jobs::read(&worker.store, job, |db, _, _| {
             crate::observer::notes_for(db, &job.repository, &snap.documents)
         })?;
         if job.payload["notes_state"].as_str() != Some(crate::observer::state_of(&notes).as_str()) {
@@ -795,7 +774,7 @@ fn reviewed_excerpts(snap: &query::Snapshot, packet: &Value) -> Vec<Value> {
 }
 
 pub async fn reflect(worker: &Worker, job: &Job) -> Result<Value> {
-    let mut snap = jobs::guarded(&worker.store, job, |db, p, repo| {
+    let mut snap = jobs::read(&worker.store, job, |db, p, repo| {
         query::snapshot(db, repo, p)
     })?;
     if job.payload["memory_retrieval"] == false {
@@ -806,7 +785,7 @@ pub async fn reflect(worker: &Worker, job: &Job) -> Result<Value> {
     let (_, profile) = configuration.profile(job.payload["model"].as_str())?;
     let question = string(&job.payload, "question", 8000)?;
     let budget = crate::answer_review::selected_budget(&job.payload, profile.input_limit)?;
-    let graph = jobs::guarded(&worker.store, job, |db, p, repo| {
+    let graph = jobs::read(&worker.store, job, |db, p, repo| {
         crate::graph::for_query(db, repo, p, &snap, &job.payload)
     })?;
     let initial_rankings = crate::graph::add_rankings(
@@ -940,7 +919,7 @@ pub async fn reflect(worker: &Worker, job: &Job) -> Result<Value> {
                     "graph_local_searched":graph.is_some(),"graph_candidate_passages":graph_candidates,
                     "code_graph_searched":code_graph_searched,"code_graph_candidate_passages":code_graph_candidates,
                     "source_documents_available":snap.documents.len(),"source_windows_included":input["sources"].as_array().unwrap().len()});
-                return jobs::guarded(&worker.store, job, |db, p, repo| {
+                return jobs::write(&worker.store, job, |db, p, repo| {
                     if job.payload["retain"] == true
                         && answer["abstain"] != true
                         && answer["review"]["status"] != "failed"
@@ -1108,7 +1087,7 @@ const REFLECT: &str = "Answer the user's entire question from supplied sources. 
 /// (`MemoryScope::bind_passage`). Memory ids are unique in a project, so a
 /// memory passage's identity is one scope's only.
 pub async fn embed(worker: &Worker, job: &Job) -> Result<Value> {
-    let (snap, scope) = jobs::guarded(&worker.store, job, |db, p, repo| {
+    let (snap, scope) = jobs::read(&worker.store, job, |db, p, repo| {
         Ok((query::snapshot(db, repo, p)?, p.memory_scope().clone()))
     })?;
     let (candidates, _) = query::candidates(&snap)?;
@@ -1117,16 +1096,12 @@ pub async fn embed(worker: &Worker, job: &Job) -> Result<Value> {
     let (_, profile) = configuration.profile(job.payload["model"].as_str())?;
     let key = model::key(profile);
     let existing: std::collections::HashSet<(String, String)> =
-        jobs::guarded(&worker.store, job, |db, p, _| {
-            rows(
-                db,
-                "SELECT identity,source_sha FROM am_vectors WHERE repository_id=? AND model_key=? AND (memory_namespace IS NOT DISTINCT FROM ? OR identity NOT LIKE 'memory:%')",
-                params![job.repository, key, p.memory_scope().bind()],
-            )
-        })?
-        .iter()
-        .map(|v| (s(v, "identity").to_owned(), s(v, "source_sha").to_owned()))
-        .collect();
+        jobs::read(&worker.store, job, |db, p, _| {
+            Ok(db
+                .stored_identities(&job.repository, &key, p.memory_scope().bind())?
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>())
+        })?;
     let mut pending: Vec<_> = candidates
         .iter()
         .filter(|c| {
@@ -1231,31 +1206,31 @@ fn store_vectors(
     rows: &[&Value],
     vectors: &[Vec<f64>],
 ) -> Result<()> {
-    jobs::guarded(&worker.store, job, |db, p, repo| {
+    jobs::write(&worker.store, job, |db, p, repo| {
         let current = query::snapshot(db, repo, p)?;
         if current.state != state {
             return Err(Error::conflict("Memory changed during embedding"));
         }
-        for (row, vector) in rows.iter().zip(vectors) {
-            // A memory passage under this scope's namespace, a source passage
-            // shared; an identity another scope's row holds is never taken.
-            let written = db.execute(
-                "INSERT INTO am_vectors(repository_id,identity,source_sha,model_key,dimensions,vector,memory_namespace) VALUES(?,?,?,?,?,?,?) ON CONFLICT(repository_id,identity,model_key) DO UPDATE SET source_sha=excluded.source_sha,dimensions=excluded.dimensions,vector=excluded.vector WHERE am_vectors.memory_namespace IS NOT DISTINCT FROM excluded.memory_namespace",
-                params![
-                    job.repository,
-                    s(row, "identity"),
-                    s(row, "source_sha"),
-                    key,
-                    vector.len(),
-                    serde_json::to_string(vector)?,
-                    p.memory_scope().bind_passage(row["kind"] == "memory")
-                ],
-            )?;
-            if written != 1 {
-                return Err(Error::conflict(
-                    "Passage identity unavailable in this scope",
-                ));
-            }
+        let stored: Vec<StoredVector> = rows
+            .iter()
+            .zip(vectors)
+            .map(|(row, vector)| StoredVector {
+                identity: s(row, "identity").into(),
+                source_sha: s(row, "source_sha").into(),
+                memory_namespace: p
+                    .memory_scope()
+                    .bind_passage(row["kind"] == "memory")
+                    .map(str::to_owned),
+                dimensions: vector.len() as u64,
+                vector: vector.clone(),
+            })
+            .collect();
+        if db.put_passage_vectors(&job.repository, key, &stored)? != stored.len() {
+            return Err(Error::conflict(
+                "Passage identity unavailable in this scope",
+            ));
+        }
+        for row in rows {
             let embedding = format!("{}:{}", job.repository, s(row, "identity"));
             crate::invalidation::record_document_dependencies(
                 db,

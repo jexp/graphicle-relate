@@ -470,11 +470,10 @@ pub fn setup_report(
         project_report["symbols"] = json!(local::code_symbols(store, &session, &repository));
     }
     // How fast questions are: the passage index and the saved code graph.
-    if let Ok(questions) =
-        store.authorized_read(&session.workspace, &session.capability, "read", |db, p| {
-            crate::indexed_query::readiness(db, &repository, p.memory_scope())
-        })
-    {
+    if let Ok(questions) = store.read_as(
+        &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+        |db, p| crate::indexed_query::readiness(db, &repository, p.memory_scope()),
+    ) {
         project_report["questions"] = questions;
     }
     let freshness = crate::phase::phase("setup_freshness", || {

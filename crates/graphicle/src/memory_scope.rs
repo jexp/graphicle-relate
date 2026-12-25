@@ -51,29 +51,11 @@ use std::fmt;
 /// graph, the passage index, observer notes and reflections). Every
 /// credential reads the sources, so their derivations are shared like them,
 /// and each is served only while its source is in the reader's own view.
-pub const TABLES: &[(&str, &str)] = &[
-    ("repo_memories", "repository_id"),
-    ("repo_runs", "repository_id"),
-    ("repo_events", "repository_id"),
-    ("am_jobs", "repository_id"),
-    ("am_call_reservations", "job_id"),
-    ("am_model_cache", "repository_id"),
-    ("am_model_calls", "repository_id"),
-    ("am_document_reads", "repository_id"),
-    ("am_work_state", "repository_id"),
-    ("am_entities", "repository_id"),
-    ("am_claims", "repository_id"),
-    ("am_entity_links", "repository_id"),
-    ("am_alias_proposals", "repository_id"),
-    ("am_claim_events", "repository_id"),
-    ("repo_memory_revisions", "memory_id"),
-    ("repo_tool_events", "run_id"),
-    ("gf_observations", "repository_id"),
-    ("gf_mental_models", "repository_id"),
-    ("gf_alias_proposals", "repository_id"),
-    ("am_query_cache", "repository_id"),
-    ("am_vectors", "repository_id"),
-];
+///
+/// The list lives with the store engine (`graphicle_store_sql::namespaced`),
+/// whose guard test enforces the namespace predicate on every statement
+/// naming one of these tables.
+pub use graphicle_store_sql::namespaced::TABLES;
 
 /// A validated namespace name: 1 to 128 ASCII letters, digits, `.`, `_` or
 /// `-`, not only dots. Holding one grants nothing; only a [`MemoryScope`]

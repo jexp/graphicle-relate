@@ -3,9 +3,11 @@
 use crate::db::{Connection, params};
 use crate::{
     Error, Result, claims, digest, integer, model, now, query,
-    store::{Principal, Store, decode, one, repo, rows, s},
+    store::{Principal, Store, decode, one, repo, s},
     string,
 };
+use graphicle_store::claims::{ClaimStore, Entity};
+use graphicle_store_sql::claims::SqlClaims;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -94,11 +96,12 @@ fn build(
         }
     }
     let facts = claims::current(db, repository, principal)?;
-    let links = rows(
-        db,
-        "SELECT * FROM am_entity_links WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-        params![s(repository, "id"), principal.memory_scope().bind()],
-    )?;
+    let links = SqlClaims(db).entity_links(s(repository, "id"), principal.memory_scope().bind())?;
+    let entities: BTreeMap<String, Entity> = SqlClaims(db)
+        .entities(s(repository, "id"), principal.memory_scope().bind())?
+        .into_iter()
+        .map(|e| (e.id.clone(), e))
+        .collect();
     let mut timeline = Vec::new();
     for fact in &facts {
         let id = format!("claim:{}", s(fact, "id"));
@@ -115,22 +118,15 @@ fn build(
                 );
             }
         }
-        for link in links.iter().filter(|l| l["claim_id"] == fact["id"]) {
-            for (field, direction) in [("subject_id", "subject"), ("object_id", "object")] {
-                let entity_id = format!("entity:{}", s(link, field));
+        for link in links.iter().filter(|l| l.claim_id == s(fact, "id")) {
+            for (linked, direction) in [(&link.subject_id, "subject"), (&link.object_id, "object")]
+            {
+                let entity_id = format!("entity:{linked}");
                 if !nodes.contains_key(&entity_id)
-                    && let Some(mut e) = one(
-                        db,
-                        "SELECT * FROM am_entities WHERE repository_id=? AND id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-                        params![
-                            s(repository, "id"),
-                            s(link, field),
-                            principal.memory_scope().bind()
-                        ],
-                    )?
+                    && let Some(e) = entities.get(linked)
                 {
-                    decode(&mut e, "data")?;
-                    nodes.insert(entity_id.clone(),json!({"id":entity_id,"kind":"entity","name":e["name"],"entity_kind":e["kind"],"aliases":e["data"]["aliases"]}));
+                    let data: Value = serde_json::from_str(&e.data)?;
+                    nodes.insert(entity_id.clone(),json!({"id":entity_id,"kind":"entity","name":e.name,"entity_kind":e.kind,"aliases":data["aliases"]}));
                 }
                 edge(
                     &mut edges,
@@ -151,8 +147,8 @@ fn build(
             .contains(&s(data, "relation"));
             edge(
                 &mut edges,
-                format!("entity:{}", s(link, "subject_id")),
-                format!("entity:{}", s(link, "object_id")),
+                format!("entity:{}", link.subject_id),
+                format!("entity:{}", link.object_id),
                 if causal { "causal" } else { "semantic" },
                 json!({"relation":data["relation"],"claim_id":fact["id"],"evidence":data["evidence"],"valid_at":data["valid_at"],"invalid_at":data["invalid_at"],"reviewed":true}),
             );
@@ -295,7 +291,7 @@ pub fn add_rankings_on(
 }
 
 pub fn read(store: &Store, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-    store.authorized(workspace,token,"read",|db,p|{
+    store.write_as(&crate::store::read_scope(workspace, token, "read"), |db,p|{
         let repository=repo(db,p,string(args,"repository_id",100)?)?;
         let snap=query::snapshot(db,&repository,p)?;
         let graph=match build(db,&repository,p,&snap,true)? {
@@ -506,7 +502,7 @@ pub fn local_rankings_on(
 }
 
 pub fn configure_neo4j(store: &Store, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-    store.authorized(workspace, token, "admin", |db, p| {
+    store.read_as(&crate::store::read_scope(workspace, token, "admin"), |db, p| {
         repo(db, p, string(args, "repository_id", 100)?)?;
         Ok(())
     })?;
@@ -526,7 +522,7 @@ pub fn configure_neo4j(store: &Store, workspace: &str, token: &str, args: &Value
     string(&secret, "username", 200)?;
     string(&secret, "password", 1000)?;
     let value = json!({"endpoint":endpoint,"database":database,"credential_ref":reference});
-    store.authorized(workspace,token,"admin",|db,p|{let repository=repo(db,p,string(args,"repository_id",100)?)?;if let Some(old)=one(db,"SELECT config FROM am_backends WHERE repository_id=? AND kind='neo4j'",[s(&repository,"id")])?{let cfg:Value=serde_json::from_str(s(&old,"config"))?;if cfg!=value{crate::projection::enqueue_config(db,workspace,s(&repository,"id"),"neo4j",&cfg,"backend_reconfigured")?;}}db.execute("INSERT INTO am_backends VALUES(?,?,?) ON CONFLICT(repository_id,kind) DO UPDATE SET config=excluded.config",params![s(&repository,"id"),"neo4j",value.to_string()])?;Ok(json!({"configured":true,"index_visibility":"private administrator-owned graph projection"}))})
+    store.write_as(&crate::store::read_scope(workspace, token, "admin"), |db,p|{let repository=repo(db,p,string(args,"repository_id",100)?)?;if let Some(old)=one(db,"SELECT config FROM am_backends WHERE repository_id=? AND kind='neo4j'",[s(&repository,"id")])?{let cfg:Value=serde_json::from_str(s(&old,"config"))?;if cfg!=value{crate::projection::enqueue_config(db,workspace,s(&repository,"id"),"neo4j",&cfg,"backend_reconfigured")?;}}db.execute("INSERT INTO am_backends VALUES(?,?,?) ON CONFLICT(repository_id,kind) DO UPDATE SET config=excluded.config",params![s(&repository,"id"),"neo4j",value.to_string()])?;Ok(json!({"configured":true,"index_visibility":"private administrator-owned graph projection"}))})
 }
 async fn cypher(
     store: &Store,
@@ -569,7 +565,7 @@ pub async fn neo4j(
     args: &Value,
     publish: bool,
 ) -> Result<Value> {
-    let (config, graph, revision) = store.authorized(workspace, token, "admin", |db, p| {
+    let (config, graph, revision) = store.read_as(&crate::store::read_scope(workspace, token, "admin"), |db, p| {
         let repository = repo(db, p, string(args, "repository_id", 100)?)?;
         let mut backend = one(
             db,
@@ -610,7 +606,7 @@ pub async fn neo4j(
         ]);
         touched=true;
         cypher(store, client, workspace, &config, statements).await?;
-        let still_current = store.authorized(workspace, token, "admin", |db, p| {
+        let still_current = store.read_as(&crate::store::read_scope(workspace, token, "admin"), |db, p| {
             let repository = repo(db, p, scope)?;
             Ok(snapshot(db, &repository, p)?["source_state"] == graph["source_state"] && crate::projection::marker(db, scope, "neo4j", &config)? == revision)
         })?;
@@ -640,7 +636,7 @@ pub async fn neo4j(
     } else {
         let results=cypher(store,client,workspace,&config,json!([{"statement":"MATCH (n:Graphicle {scope:$scope}) WHERE toLower(n.name) CONTAINS toLower($query) RETURN n.id AS id LIMIT $limit","parameters":{"scope":scope,"query":args["query"].as_str().unwrap_or(""),"limit":integer(args,"limit",20,200)?}}])).await?;
         // Read a new canonical view after the network request, so revocation wins.
-        store.authorized(workspace,token,"admin",|db,p|{
+        store.read_as(&crate::store::read_scope(workspace, token, "admin"), |db,p|{
             let repository=repo(db,p,scope)?;let current=snapshot(db,&repository,p)?;
             let ids=results[0]["data"].as_array().into_iter().flatten().filter_map(|v|v["row"][0].as_str()).collect::<BTreeSet<_>>();
             Ok(json!({"nodes":current["nodes"].as_array().unwrap().iter().filter(|n|ids.contains(s(n,"id"))).collect::<Vec<_>>(),"canonical_revalidation":true,"source_state":current["source_state"]}))

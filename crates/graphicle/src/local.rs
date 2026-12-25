@@ -1,6 +1,7 @@
 use crate::platform::CanonicalExt;
 use crate::store::{Store, s};
 use crate::{Error, Result, id, now};
+use graphicle_store::query::{BinaryHead, OriginalDocument, ProjectSources};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -619,32 +620,28 @@ fn converted(
     repository: &str,
     root: &Path,
 ) -> Result<std::collections::HashMap<String, Converted>> {
-    store.authorized_read(&session.workspace, &session.capability, "read", |db, p| {
-        let project = crate::store::repo(db, p, repository)?;
-        let mut found = std::collections::HashMap::new();
-        if !crate::fresh::converted_here(db, &p.workspace, root, s(&project, "snapshot"))? {
-            return Ok(found);
-        }
-        let mut rows = db.prepare(
-            "SELECT b.path,b.original_sha,b.source_sha,b.parser,o.content FROM am_binary_heads b \
-             JOIN repo_heads h ON h.repository_id=b.repository_id AND h.path=b.path AND h.sha256=b.source_sha \
-             JOIN repo_objects o ON o.repository_id=b.repository_id AND o.sha256=b.source_sha \
-             WHERE b.repository_id=?",
-        )?;
-        let mut rows = rows.query([s(&project, "id")])?;
-        while let Some(row) = rows.next()? {
-            found.insert(
-                row.get::<_, String>(0)?,
-                Converted {
-                    original: row.get(1)?,
-                    text_sha256: row.get(2)?,
-                    parser: row.get(3)?,
-                    text: row.get(4)?,
-                },
-            );
-        }
-        Ok(found)
-    })
+    store.read_as(
+        &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+        |db, p| {
+            let project = crate::store::repo(db, p, repository)?;
+            let mut found = std::collections::HashMap::new();
+            if !crate::fresh::converted_here(db, &p.workspace, root, s(&project, "snapshot"))? {
+                return Ok(found);
+            }
+            for head in db.converted_heads(s(&project, "id"))? {
+                found.insert(
+                    head.path,
+                    Converted {
+                        original: head.original_sha,
+                        text_sha256: head.source_sha,
+                        parser: head.parser,
+                        text: head.content,
+                    },
+                );
+            }
+            Ok(found)
+        },
+    )
 }
 
 /// Sync the folder `root` into its project: `requested` (an id, a key, a
@@ -742,10 +739,10 @@ fn sync_folder_with(
     // The snapshot this sync replaces (`sync_prepare` refuses a sync whose
     // project moved meanwhile), read alone: the project's status view also
     // assembles its documents, memories and graph.
-    let expected =
-        store.authorized_read(&session.workspace, &session.capability, "read", |db, p| {
-            Ok(crate::store::repo(db, p, &repository)?["snapshot"].clone())
-        })?;
+    let expected = store.read_as(
+        &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+        |db, p| Ok(crate::store::repo(db, p, &repository)?["snapshot"].clone()),
+    )?;
     let mut converted = converted(store, session, &repository, &root)?;
     // Document conversions run in this sync, the time they took, and the
     // documents whose text was kept (`GRAPHICLE_PHASE_TIMINGS`).
@@ -1006,22 +1003,16 @@ fn sync_folder_with(
                     "Folder changed before binary originals could be attached; sync again",
                 ));
             }
-            db.execute(
-                "DELETE FROM am_binary_heads WHERE repository_id=?",
-                [&repository],
-            )?;
-            for (path, parsed) in &binaries {
-                db.execute(
-                    "INSERT INTO am_binary_heads VALUES(?,?,?,?,?)",
-                    crate::params![
-                        repository,
-                        path,
-                        s(parsed, "text_sha256"),
-                        s(parsed, "original_sha256"),
-                        s(parsed, "parser")
-                    ],
-                )?;
-            }
+            let heads: Vec<BinaryHead> = binaries
+                .iter()
+                .map(|(path, parsed)| BinaryHead {
+                    path: path.clone(),
+                    text_sha256: s(parsed, "text_sha256").to_string(),
+                    original_sha256: s(parsed, "original_sha256").to_string(),
+                    parser: s(parsed, "parser").to_string(),
+                })
+                .collect();
+            db.replace_binary_heads(&repository, &heads)?;
             // The folder is this project's from now on.
             crate::folders::record(db, &p.workspace, &repository, &root)?;
             crate::fresh::record(db, &p.workspace, &root, &mark, s(&current, "snapshot"))?;
@@ -1033,12 +1024,14 @@ fn sync_folder_with(
     let passage_index = crate::phase::phase("sync_passage_index", || {
         crate::passage_index::update(store, &repository, index_full)
     });
-    let (limited, not_analysed) =
-        store.authorized_read(&session.workspace, &session.capability, "read", |db, p| {
+    let (limited, not_analysed) = store.read_as(
+        &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+        |db, p| {
             let current = crate::store::repo(db, p, &repository)?;
-            crate::store::analysis_report(db, s(&current, "id"))
-        })?;
-    skipped.extend(not_analysed);
+            crate::sync_store::analysis_report(db, s(&current, "id"))
+        },
+    )?;
+    skipped.extend(not_analysed.iter().map(|file| json!(file)));
     skipped.sort_by(|a, b| s(a, "path").cmp(s(b, "path")));
     let mut result = json!({"repository_id":repository,"files":file_count,"binary_documents":binaries.len(),"original_bytes":binary_bytes,"bytes":bytes,"excluded":excluded.len(),"snapshot":prepared["snapshot"],"replayed":prepared["replayed"]});
     // Files read although an ignore pattern matches them, because Git tracks
@@ -1115,10 +1108,17 @@ fn store_originals(
 ) -> Result<()> {
     store.authorized(&session.workspace,&session.capability,"collect",|db,p|{
         crate::store::repo(db,p,repository)?;
-        for (path,original,parsed) in originals {
-            db.execute("INSERT INTO am_original_documents VALUES(?,NULL,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",crate::params![repository,format!("file:{path}"),s(parsed,"original_sha256"),path,s(parsed,"parser"),s(parsed,"text_sha256"),original,now()])?;
-        }
-        let size:i64=db.query_row("SELECT coalesce(sum(length(bytes)),0) FROM am_original_documents WHERE repository_id=?",[repository],|r|r.get(0))?;
+        let documents: Vec<OriginalDocument> = originals
+            .iter()
+            .map(|(path, original, parsed)| OriginalDocument {
+                path,
+                original_sha256: s(parsed, "original_sha256"),
+                parser: s(parsed, "parser"),
+                text_sha256: s(parsed, "text_sha256"),
+                bytes: original,
+            })
+            .collect();
+        let size = db.retain_originals(repository, &documents, &now())?;
         let cap=store.limits()?.retained_original_bytes;
         if usize::try_from(size).unwrap_or(usize::MAX)>cap{return Err(Error::bad(format!("Retained document originals exceed {}; prune earlier versions with storage.prune, or raise the limit with {}",crate::limits::size(cap),crate::limits::raise("retained_original_bytes"))));}Ok(())
     })
@@ -1294,7 +1294,7 @@ fn send_batches(
 /// and `edges`), else the state of its projection (`queued`, `running`,
 /// `failed` or `none`, `jobs::projection_state`), and the `episode`.
 pub fn graph_report(store: &Store, session: &Session, repository: &str) -> Result<Value> {
-    store.authorized_read(&session.workspace, &session.capability, "read", |db, p| {
+    store.read_as(&crate::store::read_scope(&session.workspace, &session.capability, "read"), |db, p| {
         let repository = crate::store::repo(db, p, repository)?;
         let id = s(&repository, "id");
         let episode = crate::graph_projection::current_episode(db, id)?;
@@ -1317,23 +1317,26 @@ pub fn graph_report(store: &Store, session: &Session, repository: &str) -> Resul
 /// built. One count for `setup`'s summary and `status`.
 pub fn code_symbols(store: &Store, session: &Session, repository: &str) -> Option<usize> {
     store
-        .authorized_read(&session.workspace, &session.capability, "read", |db, p| {
-            let row = crate::store::repo(db, p, repository)?;
-            let id = s(&row, "id");
-            let episode = crate::graph_projection::current_episode(db, id)?;
-            if crate::graph_projection::episode_row(db, id, &episode)?.is_none() {
-                return Ok(None);
-            }
-            let handle = crate::graph_projection::resident(db, id, &episode)?;
-            let graph: &graphicle::graph::Graph = &handle;
-            Ok(Some(
-                graph
-                    .nodes()
-                    .iter()
-                    .filter(|node| crate::code_graph_arm::code_symbol(&node.attributes))
-                    .count(),
-            ))
-        })
+        .read_as(
+            &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+            |db, p| {
+                let row = crate::store::repo(db, p, repository)?;
+                let id = s(&row, "id");
+                let episode = crate::graph_projection::current_episode(db, id)?;
+                if crate::graph_projection::episode_row(db, id, &episode)?.is_none() {
+                    return Ok(None);
+                }
+                let handle = crate::graph_projection::resident(db, id, &episode)?;
+                let graph: &graphicle::graph::Graph = &handle;
+                Ok(Some(
+                    graph
+                        .nodes()
+                        .iter()
+                        .filter(|node| crate::code_graph_arm::code_symbol(&node.attributes))
+                        .count(),
+                ))
+            },
+        )
         .ok()
         .flatten()
 }
@@ -1393,10 +1396,13 @@ fn build_graph_with(
     // failure leaves them reading it from the store.
     if matches!(report["status"].as_str(), Some("built" | "current")) {
         let saved = crate::phase::phase("graph_save", || {
-            store.authorized_read(&session.workspace, &session.capability, "read", |db, p| {
-                let project = crate::store::repo(db, p, repository)?;
-                crate::query_graph::ensure(db, s(&project, "id"), retry)
-            })
+            store.read_as(
+                &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+                |db, p| {
+                    let project = crate::store::repo(db, p, repository)?;
+                    crate::query_graph::ensure(db, s(&project, "id"), retry)
+                },
+            )
         });
         report["saved_graph"] = match saved {
             Ok(saved) => saved,
@@ -1420,11 +1426,13 @@ fn build_graph_only(
     let mut waiting = false;
     let mut busy_said = false;
     if progress && report["status"] == "queued" {
-        let files =
-            store.authorized_read(&session.workspace, &session.capability, "read", |db, p| {
+        let files = store.read_as(
+            &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+            |db, p| {
                 let repository = crate::store::repo(db, p, repository)?;
                 Ok(crate::store::heads(db, s(&repository, "id"))?.len())
-            })?;
+            },
+        )?;
         eprintln!("graphicle: building the code graph of {files} files...");
     }
     let mut attempts = 0;
@@ -1608,13 +1616,7 @@ fn restore_sqlite(backup: &std::path::Path, directory: &std::path::Path) -> Resu
     let integrity: String = source
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
         .map_err(crate::db::Error::from)?;
-    let schema: bool = source
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='repo_projects')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(crate::db::Error::from)?;
+    let schema = graphicle_store_sql::project::backup_holds_projects(&source)?;
     if integrity != "ok" || !schema {
         return Err(Error::bad("This is not a valid Graphicle store backup"));
     }

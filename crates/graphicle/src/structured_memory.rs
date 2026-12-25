@@ -1,12 +1,14 @@
 //! Structured recall over the existing reviewed-memory journal and source ACLs.
 //! No second store, implicit approval, model call or benchmark-specific policy.
-use crate::db::{Connection, params};
+use crate::db::Connection;
 use crate::{
     Error, Result, memory, now, query,
-    store::{Store, decode, repo, rows, s},
+    store::{Store, decode, repo, s},
     string,
 };
 use graphicle_memory::recall::{self, Metadata, Query, Record};
+use graphicle_store::memory::MemoryRecords;
+use graphicle_store_sql::memory::SqlMemory;
 use serde_json::{Value, json};
 
 pub fn metadata(value: &Value) -> Result<Metadata> {
@@ -28,14 +30,10 @@ pub fn attach(
     if let Some(value) = args.get("recall") {
         data["recall"] = serde_json::to_value(metadata(value)?)?;
     } else if let Some(identifier) = args["memory_id"].as_str()
-        && let Some(mut prior) = crate::store::one(
-            db,
-            "SELECT data FROM repo_memories WHERE repository_id=? AND id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-            params![repository, identifier, scope.bind()],
-        )?
+        && let Some(prior) = SqlMemory(db).record(repository, scope.bind(), identifier)?
     {
-        decode(&mut prior, "data")?;
-        if let Some(value) = prior["data"].get("recall") {
+        let prior: Value = serde_json::from_str(&prior.data)?;
+        if let Some(value) = prior.get("recall") {
             data["recall"] = serde_json::to_value(metadata(value)?)?;
         }
     }
@@ -165,90 +163,135 @@ impl Store {
             ),
             None => None,
         };
-        self.authorized_read(workspace, token, "read", |db, p| {
-            let repository = repo(db, p, string(args, "repository_id", 100)?)?;
-            let documents = memory::documents(db, &repository, p)?;
-            let visible = memory::list_of_scoped(db, &repository, &documents, true, p.memory_scope())?;
-            let mut memories = Vec::new();
-            let mut descriptors = Vec::new();
-            let mut evidence_memories = Vec::new();
-            let mut withheld = 0;
-            let at = graphicle_memory::temporal::instant(&now()).map_err(Error::bad)?;
-            for current in &visible {
-                // Knowledge time chooses a revision, not an earlier trust or
-                // access decision. Withdrawn or stale current memories must
-                // stay unavailable even when their journal has reviewed text.
-                if current["state"] != "reviewed" || current["stale"] == true {
-                    withheld += 1;
-                    continue;
-                }
-                let selected = if let Some(known) = known {
-                    let mut selected = None;
-                    for mut revision in rows(db,
-                        "SELECT data,created_at FROM repo_memory_revisions WHERE memory_id=? AND memory_namespace IS NOT DISTINCT FROM ? ORDER BY revision",
-                        params![s(current, "id"), p.memory_scope().bind()])? {
-                        if graphicle_memory::temporal::instant(s(&revision, "created_at")).map_err(Error::bad)? <= known {
-                            decode(&mut revision, "data")?;
-                            let mut value = revision["data"].clone();
-                            crate::memory_scope::conceal(&mut value);
-                            decode(&mut value, "data")?;
-                            selected = Some(value);
-                        }
+        self.read_as(
+            &crate::store::read_scope(workspace, token, "read"),
+            |db, p| {
+                let repository = repo(db, p, string(args, "repository_id", 100)?)?;
+                let documents = memory::documents(db, &repository, p)?;
+                let visible =
+                    memory::list_of_scoped(db, &repository, &documents, true, p.memory_scope())?;
+                let mut journals: std::collections::BTreeMap<String, Vec<_>> = Default::default();
+                if known.is_some() {
+                    for revision in
+                        SqlMemory(db).revisions(s(&repository, "id"), p.memory_scope().bind())?
+                    {
+                        journals
+                            .entry(revision.memory_id.clone())
+                            .or_default()
+                            .push(revision);
                     }
-                    selected
-                } else { Some(current.clone()) };
-                let Some(mut selected) = selected else { continue };
-                // list_of has already checked current access and calculated
-                // transitive freshness for every memory in one batch. Only a
-                // historical revision needs its own dependency revalidation.
-                let unavailable = if known.is_some() {
-                    !memory::accessible(&selected["data"], &documents, &visible)
-                        || !memory::reasons(
-                            db,
-                            s(&repository, "id"),
-                            Some(s(current, "id")),
-                            &selected["data"],
-                            &documents,
-                            &visible,
-                        )?
-                        .is_empty()
-                } else { selected["stale"] == true };
-                if selected["state"] != "reviewed" || unavailable {
-                    withheld += 1;
-                    continue;
                 }
-                selected["stale"] = json!(false);
-                let Some(value) = selected["data"].get("recall") else {
-                    evidence_memories.push(selected);
-                    continue;
+                let mut memories = Vec::new();
+                let mut descriptors = Vec::new();
+                let mut evidence_memories = Vec::new();
+                let mut withheld = 0;
+                let at = graphicle_memory::temporal::instant(&now()).map_err(Error::bad)?;
+                for current in &visible {
+                    // Knowledge time chooses a revision, not an earlier trust or
+                    // access decision. Withdrawn or stale current memories must
+                    // stay unavailable even when their journal has reviewed text.
+                    if current["state"] != "reviewed" || current["stale"] == true {
+                        withheld += 1;
+                        continue;
+                    }
+                    let selected = if let Some(known) = known {
+                        let mut selected = None;
+                        for revision in journals.remove(s(current, "id")).unwrap_or_default() {
+                            if graphicle_memory::temporal::instant(&revision.created_at)
+                                .map_err(Error::bad)?
+                                <= known
+                            {
+                                let mut value: Value = serde_json::from_str(&revision.data)?;
+                                decode(&mut value, "data")?;
+                                selected = Some(value);
+                            }
+                        }
+                        selected
+                    } else {
+                        Some(current.clone())
+                    };
+                    let Some(mut selected) = selected else {
+                        continue;
+                    };
+                    // list_of has already checked current access and calculated
+                    // transitive freshness for every memory in one batch. Only a
+                    // historical revision needs its own dependency revalidation.
+                    let unavailable = if known.is_some() {
+                        !memory::accessible(&selected["data"], &documents, &visible)
+                            || !memory::reasons(
+                                db,
+                                s(&repository, "id"),
+                                Some(s(current, "id")),
+                                &selected["data"],
+                                &documents,
+                                &visible,
+                            )?
+                            .is_empty()
+                    } else {
+                        selected["stale"] == true
+                    };
+                    if selected["state"] != "reviewed" || unavailable {
+                        withheld += 1;
+                        continue;
+                    }
+                    selected["stale"] = json!(false);
+                    let Some(value) = selected["data"].get("recall") else {
+                        evidence_memories.push(selected);
+                        continue;
+                    };
+                    let descriptor = metadata(value)?;
+                    if recall::eligibility(&descriptor, &request, at)
+                        .map_err(Error::bad)?
+                        .is_none()
+                    {
+                        evidence_memories.push(selected.clone());
+                    }
+                    descriptors.push(descriptor);
+                    memories.push(selected);
+                }
+                let records: Vec<_> = memories
+                    .iter()
+                    .zip(&descriptors)
+                    .map(|(m, metadata)| Record {
+                        id: s(m, "id"),
+                        text: s(m, "body"),
+                        metadata,
+                    })
+                    .collect();
+                let selection = recall::select(&records, &request, at).map_err(Error::bad)?;
+                let by_id: std::collections::BTreeMap<_, _> =
+                    memories.iter().map(|m| (s(m, "id"), m)).collect();
+                let selected: Vec<Value> = selection
+                    .hits
+                    .iter()
+                    .map(|hit| -> Result<Value> {
+                        let mut memory = by_id[hit.id.as_str()].clone();
+                        memory["match"] = serde_json::to_value(hit)?;
+                        Ok(memory)
+                    })
+                    .collect::<Result<_>>()?;
+                let snapshot = query::Snapshot {
+                    repository,
+                    state: memory::state(&documents),
+                    documents,
+                    memories: evidence_memories,
+                    graph: json!({"edges":[]}),
                 };
-                let descriptor = metadata(value)?;
-                if recall::eligibility(&descriptor, &request, at).map_err(Error::bad)?.is_none() {
-                    evidence_memories.push(selected.clone());
-                }
-                descriptors.push(descriptor);
-                memories.push(selected);
-            }
-            let records: Vec<_> = memories.iter().zip(&descriptors).map(|(m, metadata)|
-                Record { id: s(m, "id"), text: s(m, "body"), metadata }).collect();
-            let selection = recall::select(&records, &request, at).map_err(Error::bad)?;
-            let by_id: std::collections::BTreeMap<_, _> = memories.iter().map(|m| (s(m,"id"), m)).collect();
-            let selected: Vec<Value> = selection.hits.iter().map(|hit| -> Result<Value> {
-                let mut memory = by_id[hit.id.as_str()].clone();
-                memory["match"] = serde_json::to_value(hit)?;
-                Ok(memory)
-            }).collect::<Result<_>>()?;
-            let snapshot = query::Snapshot { repository, state: memory::state(&documents),
-                documents, memories: evidence_memories, graph: json!({"edges":[]}) };
-            let sources = crate::memory_evidence::gather(&snapshot, &selected)?;
-            let windows: Vec<_> = sources.hits.iter().map(|hit|
-                json!({"id":hit["source"]["id"],"text":hit["text"]})).collect();
-            let support = sources.coverage(&windows);
-            Ok(json!({"memories":selected,"selection":selection,"evidence":sources.hits,
+                let sources = crate::memory_evidence::gather(&snapshot, &selected)?;
+                let windows: Vec<_> = sources
+                    .hits
+                    .iter()
+                    .map(|hit| json!({"id":hit["source"]["id"],"text":hit["text"]}))
+                    .collect();
+                let support = sources.coverage(&windows);
+                Ok(
+                    json!({"memories":selected,"selection":selection,"evidence":sources.hits,
                 "memory_support":support,
                 "withheld_unreviewed_or_stale":withheld,"match_mode":request.match_mode,
                 "as_of":request.as_of,"known_at":args["known_at"],"model_calls":0,
-                "semantic_entailment_verified":false}))
-        })
+                "semantic_entailment_verified":false}),
+                )
+            },
+        )
     }
 }

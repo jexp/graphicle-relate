@@ -1,10 +1,11 @@
 //! Native ownership of the same source/revision tables used by the original host.
 use crate::db::{
     Connection, OptionalExtension, Params, Transaction, TransactionBehavior, params,
-    types::ValueRef,
 };
-use crate::{Error, Result, digest, id, integer, native, now, string};
-use serde_json::{Map, Value, json};
+use crate::{Error, Result, id, now, string};
+use graphicle_store::{Effect, Outcome, Scope, TouchKind};
+use graphicle_store_sql::schema;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     panic::Location,
@@ -206,30 +207,10 @@ impl Principal {
     }
 }
 pub fn rows(db: &Connection, sql: &str, arguments: impl Params) -> Result<Vec<Value>> {
-    let mut statement = db.prepare(sql)?;
-    let names: Vec<String> = statement
-        .column_names()
-        .iter()
-        .map(|x| x.to_string())
-        .collect();
-    let mapped = statement.query_map(arguments, |row| {
-        let mut value = Map::new();
-        for (i, name) in names.iter().enumerate() {
-            let field = match row.get_ref(i)? {
-                ValueRef::Null => Value::Null,
-                ValueRef::Integer(n) => json!(n),
-                ValueRef::Real(n) => json!(n),
-                ValueRef::Text(s) => json!(String::from_utf8_lossy(s)),
-                ValueRef::Blob(_) => Value::Null,
-            };
-            value.insert(name.clone(), field);
-        }
-        Ok(Value::Object(value))
-    })?;
-    Ok(mapped.collect::<std::result::Result<Vec<_>, _>>()?)
+    Ok(graphicle_store_sql::connectors::rows(db, sql, arguments)?)
 }
 pub fn one(db: &Connection, sql: &str, arguments: impl Params) -> Result<Option<Value>> {
-    Ok(rows(db, sql, arguments)?.into_iter().next())
+    Ok(graphicle_store_sql::connectors::one(db, sql, arguments)?)
 }
 pub fn decode(value: &mut Value, key: &str) -> Result<()> {
     if let Some(raw) = value[key].as_str() {
@@ -279,128 +260,6 @@ pub fn hash(value: &str) -> Result<&str> {
     } else {
         Ok(value)
     }
-}
-
-/// One manifest entry of a committing sync: whether its content still needs
-/// analysis or chunk rows.
-struct SyncDocument {
-    path: String,
-    sha: String,
-    analyze: bool,
-    chunk: bool,
-}
-
-/// Documents a commit loads, analyses and chunks at a time (at most
-/// [`crate::limits::REQUEST_BYTES`] of text).
-const COMMIT_BATCH_FILES: usize = 512;
-
-/// The search chunks of `content` at `path`: forty lines each, indexed with
-/// the path's words, the text and the text's words.
-fn chunk_rows(path: &str, content: &str) -> Vec<(usize, usize, String)> {
-    let path_words = graphicle_memory::text::words(path).join(" ");
-    content
-        .split_inclusive('\n')
-        .collect::<Vec<_>>()
-        .chunks(40)
-        .enumerate()
-        .map(|(number, chunk)| {
-            let line = number * 40 + 1;
-            let text = chunk.join("");
-            let indexed = format!(
-                "{path_words}\n{text}\n{}",
-                graphicle_memory::text::words(&text).join(" ")
-            );
-            (line, line + chunk.len() - 1, indexed)
-        })
-        .collect()
-}
-
-/// The `repo_parses` row of `content` at `path`: its revision and analysis,
-/// within the native `analyze` request's `limits`. Limits never fail an
-/// analysis. An analysis that fails otherwise is recorded as skipped, with
-/// the reason, and the file stays searchable as text. Limited and skipped
-/// analyses carry `revisions[1]` (the limited revision), so a change of the
-/// limits redoes them; complete ones carry `revisions[0]`.
-///
-/// A failure that is not about the file is not cached as the file's: a
-/// parser that is missing or incompatible fails the commit, and a parse that
-/// did not finish (a timeout under load) or a caught panic is recorded under
-/// a revision the next sync treats as outdated, so each sync retries it once.
-fn analysis_row(
-    path: &str,
-    content: &str,
-    limits: &Value,
-    revisions: [&str; 2],
-) -> Result<(String, String)> {
-    let analysis = match native(
-        "analyze",
-        json!({"path":path,"content":content,"limits":limits}),
-    ) {
-        Ok(analysis) => analysis,
-        Err(error) if parser_unavailable(&error.message) => {
-            return Err(Error::bad(format!(
-                "Could not analyse {path}: {}. Reinstall Graphicle",
-                error.message
-            )));
-        }
-        Err(error) => {
-            let revision = if transient_failure(&error.message) {
-                format!("{}+retry", revisions[1])
-            } else {
-                revisions[1].to_string()
-            };
-            let skipped = graphicle_memory::structure::skipped(&error.message);
-            return Ok((revision, skipped.to_string()));
-        }
-    };
-    let revision = if analysis.get("limited").is_some() || analysis.get("skipped").is_some() {
-        revisions[1]
-    } else {
-        revisions[0]
-    };
-    Ok((revision.to_string(), analysis.to_string()))
-}
-
-/// An analysis error that is about this installation, not the file.
-fn parser_unavailable(message: &str) -> bool {
-    message.starts_with("Bundled parser unavailable")
-        || message.starts_with("Parser grammar is incompatible")
-}
-
-/// An analysis error that may not recur: a parse that did not finish (a
-/// timeout under load) or a caught panic.
-fn transient_failure(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    message.starts_with("Source parsing did not complete")
-        || message.starts_with("Native operation failed")
-        || lower.contains("timeout")
-        || lower.contains("timed out")
-}
-
-/// The files of `repository`'s current heads whose structure analysis was
-/// limited (`[{path, limit, reason}]`) or skipped (`[{path, reason}]`), in
-/// path order. Complete analyses carry `structure::REVISION`, so only the
-/// others are read.
-pub fn analysis_report(db: &Connection, repository: &str) -> Result<(Vec<Value>, Vec<Value>)> {
-    let mut statement = db.prepare_cached(
-        "SELECT h.path,p.data FROM repo_heads h JOIN repo_parses p ON p.repository_id=h.repository_id AND p.path=h.path AND p.sha256=h.sha256 WHERE h.repository_id=? AND p.revision!=? ORDER BY h.path",
-    )?;
-    let rows = statement.query_map(
-        params![repository, graphicle_memory::structure::REVISION],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-    )?;
-    let (mut limited, mut skipped) = (Vec::new(), Vec::new());
-    for row in rows {
-        let (path, data) = row?;
-        let analysis: Value = serde_json::from_str(&data)?;
-        if analysis.get("skipped").is_some() {
-            skipped.push(json!({"path":path,"reason":analysis["issues"][0]}));
-        } else if let Some(limit) = analysis["limited"].as_str() {
-            let reason = graphicle_memory::structure::limit_issues(&analysis).join("; ");
-            limited.push(json!({"path":path,"limit":limit,"reason":reason}));
-        }
-    }
-    Ok((limited, skipped))
 }
 
 impl Store {
@@ -609,20 +468,20 @@ fn run_migrations(db: &Connection) -> Result<()> {
     // refuse the store even if a non-transactional SQLite migration stops
     // partway through.
     require_namespace_reader(db)?;
-    db.execute_batch(include_str!("schema.sql"))?;
+    db.execute_batch(schema::SCHEMA)?;
     if sqlite {
         // SQLite stores have kept an FTS5 index of passage text since the
         // first release. Nothing queries it; PostgreSQL stores have none.
         db.execute_batch(SQLITE_SEARCH)?;
     }
-    db.execute_batch(include_str!("workflow_schema.sql"))?;
-    db.execute_batch(include_str!("expansion_schema.sql"))?;
-    db.execute_batch(include_str!("projection_schema.sql"))?;
+    db.execute_batch(schema::WORKFLOW)?;
+    db.execute_batch(schema::EXPANSION)?;
+    db.execute_batch(schema::PROJECTION)?;
     ensure_column(db, "gf_episodes", "parent_episode", "TEXT")?;
-    db.execute_batch(include_str!("temporal_schema.sql"))?;
+    db.execute_batch(schema::TEMPORAL)?;
     crate::temporal_graph::migrate(db)?;
     crate::graph_delta::migrate(db)?;
-    db.execute_batch(include_str!("product_schema.sql"))?;
+    db.execute_batch(schema::PRODUCT)?;
     crate::work_state::migrate(db)?;
     // Memory namespaces: a nullable `memory_namespace` on credentials and on
     // every table of agent-written memory and its caches (NULL: shared, as
@@ -716,7 +575,7 @@ pub fn migrate_pool(pool: &Arc<crate::db::Database>) -> Result<()> {
         if !schema_current(&tx, &digest)? {
             let db: &Connection = &tx;
             db.execute_batch("SET LOCAL client_min_messages = warning")?;
-            db.execute_batch(include_str!("functions.sql"))?;
+            db.execute_batch(schema::FUNCTIONS)?;
             db.execute_batch(READERS)?;
             db.execute_batch(STORE_SCHEMA)?;
             ensure_column(db, "store_schema", "tables", "BIGINT NOT NULL DEFAULT 0")?;
@@ -811,10 +670,25 @@ impl Store {
         permission: &str,
         f: impl FnOnce(&Transaction<'_>, &Principal) -> Result<T>,
     ) -> Result<T> {
+        self.write_as(&read_scope(workspace, token, permission), f)
+    }
+    /// A write transaction as the principal `scope` names, once its role
+    /// grants the scope's permission.
+    #[track_caller]
+    pub fn write_as<T>(
+        &self,
+        scope: &Scope,
+        f: impl FnOnce(&Transaction<'_>, &Principal) -> Result<T>,
+    ) -> Result<T> {
+        let (workspace, token, permission) = (
+            scope.workspace.as_str(),
+            scope.credential.as_str(),
+            scope.permission.as_str(),
+        );
         if token.len() > 512 {
             return Err(Error::denied());
         }
-        let mut namespace: Option<String> = None;
+        let mut effects = Vec::new();
         let result = self.transaction(|db| {
             let hash = graphicle_memory::text::sha256(token.as_bytes());
             let mut principal = authorize_hash(db, workspace, &hash, permission)?;
@@ -831,27 +705,20 @@ impl Store {
                     lock_namespace_for_write(db, workspace, &bound)?;
                     principal = authorize_hash(db, workspace, &hash, permission)?;
                 }
-                namespace = Some(bound);
+                let kind = if permission == "read" {
+                    TouchKind::Read
+                } else {
+                    TouchKind::Write
+                };
+                effects.push(Effect::Touch {
+                    workspace: workspace.to_owned(),
+                    namespace: bound,
+                    kind,
+                });
             }
             f(db, &principal)
         })?;
-        if let Some(namespace) = namespace {
-            // `stats` reports when a namespace was last read and written: a
-            // call that only needs `read` (recall over the write path, which
-            // counts what it served) is a read. The timestamp is written after
-            // the commit and is best-effort, so it neither holds a row lock
-            // for the whole request nor turns a successful call into an error.
-            let sql = if permission == "read" {
-                "UPDATE am_memory_namespaces SET last_read_at=? WHERE workspace_id=? AND name=?"
-            } else {
-                "UPDATE am_memory_namespaces SET last_write_at=? WHERE workspace_id=? AND name=?"
-            };
-            let _ = self.counter(|db| {
-                db.execute(sql, params![now(), workspace, namespace])?;
-                Ok(())
-            });
-        }
-        Ok(result)
+        Ok(crate::effects::run(self, Outcome::new(result, effects)))
     }
     /// `authorized` for operations that only read: a read-only snapshot.
     pub fn authorized_read<T>(
@@ -861,31 +728,37 @@ impl Store {
         permission: &str,
         f: impl FnOnce(&Transaction<'_>, &Principal) -> Result<T>,
     ) -> Result<T> {
-        if token.len() > 512 {
+        self.read_as(&read_scope(workspace, token, permission), f)
+    }
+    /// A read-only snapshot as the principal `scope` names, once its role
+    /// grants the scope's permission.
+    pub fn read_as<T>(
+        &self,
+        scope: &Scope,
+        f: impl FnOnce(&Transaction<'_>, &Principal) -> Result<T>,
+    ) -> Result<T> {
+        if scope.credential.len() > 512 {
             return Err(Error::denied());
         }
-        let mut namespace: Option<String> = None;
+        let mut effects = Vec::new();
         let result = self.read(|db| {
             let principal = authorize_hash(
                 db,
-                workspace,
-                &graphicle_memory::text::sha256(token.as_bytes()),
-                permission,
+                &scope.workspace,
+                &graphicle_memory::text::sha256(scope.credential.as_bytes()),
+                &scope.permission,
             )?;
             let value = f(db, &principal)?;
-            namespace = principal.memory_scope().bind().map(str::to_owned);
+            if let Some(bound) = principal.memory_scope().bind() {
+                effects.push(Effect::Touch {
+                    workspace: scope.workspace.clone(),
+                    namespace: bound.to_owned(),
+                    kind: TouchKind::Read,
+                });
+            }
             Ok(value)
         })?;
-        if let Some(namespace) = namespace {
-            // The timestamp is best-effort; it must never turn a successful
-            // memory read into an error due to a competing telemetry writer.
-            let _=self.counter(|db| {
-                db.execute("UPDATE am_memory_namespaces SET last_read_at=? WHERE workspace_id=? AND name=?",
-                    params![now(),workspace,namespace])?;
-                Ok(())
-            });
-        }
-        Ok(result)
+        Ok(crate::effects::run(self, Outcome::new(result, effects)))
     }
     pub fn create_workspace(&self, name: &str) -> Result<Value> {
         string(&json!({"name":name}), "name", 100)?;
@@ -910,7 +783,7 @@ impl Store {
         })
     }
     pub fn grant(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace,token,"admin",|db,p| {
+        self.write_as(&read_scope(workspace, token, "admin"),|db,p| {
             let role=string(args,"role",30)?;
             if !CREDENTIAL_ROLES.contains(&role) {
                 // A role an installed extension defines, which it may refuse
@@ -970,12 +843,12 @@ impl Store {
         })
     }
     pub fn revoke(&self, workspace: &str, token: &str, credential: &str) -> Result<Value> {
-        self.authorized(workspace, token, "admin", |db, _| {
+        self.write_as(&read_scope(workspace, token, "admin"), |db, _| {
             revoke_credential(db, workspace, credential)
         })
     }
     pub fn register(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace,token,"collect",|db,p| {
+        self.write_as(&read_scope(workspace, token, "collect"),|db,p| {
             let key=string(args,"project_key",200)?; let name=string(args,"name",150)?;
             if let Some(row)=one(db,"SELECT id FROM repo_projects WHERE workspace_id=? AND project_key=?",params![workspace,key])? {repo(db,p,s(&row,"id"))?;return Ok(json!({"id":row["id"],"replayed":true}));}
             let identifier=id();let stamp=now();
@@ -987,364 +860,13 @@ impl Store {
     /// project `graphicle pr` registers for a commit range. Linking skips it
     /// while another project exports its packages. Idempotent.
     pub fn mark_pr_scratch(&self, workspace: &str, token: &str, repository: &str) -> Result<Value> {
-        self.authorized(workspace, token, "collect", |db, p| {
+        self.write_as(&read_scope(workspace, token, "collect"), |db, p| {
             let repository = repo(db, p, repository)?;
             db.execute(
                 "INSERT INTO repo_project_roles(repository_id,role,created_at) VALUES(?,?,?) ON CONFLICT DO NOTHING",
                 params![s(&repository, "id"), crate::graph_projection::PR_SCRATCH, now()],
             )?;
             Ok(json!({"id":repository["id"],"role":crate::graph_projection::PR_SCRATCH}))
-        })
-    }
-    /// Start a sync (`sync.prepare`) with the snapshot's manifest,
-    /// `[{path, sha256, bytes}]`. A request carries at most
-    /// [`crate::limits::REQUEST_FILES`] entries, so a larger manifest comes in
-    /// parts: every part but the last has `manifest_complete: false`, and the
-    /// parts after the first name the `sync_id` the first one returned. The
-    /// manifest is held to the project limits of whoever runs Graphicle
-    /// ([`crate::limits`]); its last part returns the `snapshot` and the paths
-    /// whose content is `missing`, or `replayed: true` for an unchanged tree.
-    /// A failed request changes nothing; `sync.abort` drops an unfinished sync.
-    pub fn sync_prepare(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        let limits = self.limits()?;
-        let manifest = args["manifest"]
-            .as_array()
-            .ok_or_else(|| Error::bad("Expected manifest"))?;
-        if manifest.len() > crate::limits::REQUEST_FILES {
-            return Err(Error::bad(
-                "At most 5,000 manifest entries per request; send a larger manifest in parts with manifest_complete: false",
-            ));
-        }
-        let complete = match args.get("manifest_complete") {
-            None | Some(Value::Null) => true,
-            Some(Value::Bool(complete)) => *complete,
-            Some(_) => return Err(Error::bad("Expected manifest_complete: true or false")),
-        };
-        let mut part = BTreeMap::new();
-        for item in manifest {
-            let name = path(string(item, "path", 1000)?)?;
-            let sha = hash(string(item, "sha256", 64)?)?;
-            let size = integer(item, "bytes", 0, limits.file_bytes)?;
-            if part
-                .insert(name.to_string(), json!({"sha256":sha,"bytes":size}))
-                .is_some()
-            {
-                return Err(Error::bad("Duplicate source path"));
-            }
-        }
-        let continued = match args.get("sync_id") {
-            None | Some(Value::Null) => None,
-            Some(_) => Some(string(args, "sync_id", 100)?),
-        };
-        let metadata = args.get("metadata").cloned().unwrap_or(json!({}));
-        if !metadata.is_object() || metadata.to_string().len() > 65536 {
-            return Err(Error::bad("Invalid bounded metadata"));
-        }
-        let limited = graphicle_memory::structure::limited_revision(&limits.analysis());
-        self.authorized(workspace,token,"collect",|db,p| {
-            let repository=repo(db,p,string(args,"repository_id",100)?)?;
-            let identifier=s(&repository,"id");
-            // Earlier parts' entries, the snapshot the sync started from, and its metadata.
-            let (mut files,expected,metadata)=match continued {
-                Some(sync_id)=>{
-                    let sync=one(db,"SELECT * FROM repo_syncs WHERE repository_id=? AND id=?",params![identifier,sync_id])?.ok_or_else(||Error::bad("Sync not found"))?;
-                    if s(&sync,"state")!="preparing" {return Err(Error::conflict("Sync is not waiting for more of its manifest"));}
-                    (serde_json::from_str::<BTreeMap<String,Value>>(s(&sync,"manifest"))?,s(&sync,"expected_snapshot").to_string(),s(&sync,"metadata").to_string())
-                }
-                None=>{
-                    if repository["snapshot"]!=args["expected_snapshot"] {return Err(Error::conflict("Repository changed during scanning"));}
-                    (BTreeMap::new(),s(&repository,"snapshot").to_string(),metadata.to_string())
-                }
-            };
-            for (name,item) in part {
-                if files.insert(name,item).is_some() {return Err(Error::bad("Duplicate source path"));}
-            }
-            let bytes:usize=files.values().map(|item|item["bytes"].as_u64().unwrap_or(0) as usize).sum();
-            if files.len()>limits.project_files || bytes>limits.project_bytes {
-                return Err(crate::limits::project_refusal(files.len(),bytes,false,&limits));
-            }
-            let unfinished=|db:&Connection|->Result<()>{
-                let count:i64=db.query_row("SELECT count(*) FROM repo_syncs WHERE repository_id=? AND state IN ('pending','preparing')",[identifier],|r|r.get(0))?;
-                if count>=20{return Err(Error::conflict("Abort an unfinished sync before adding another"));}
-                Ok(())
-            };
-            if !complete {
-                let manifest=graphicle_memory::text::canonical(&json!(files));
-                let sync_id=match continued {
-                    Some(sync_id)=>{db.execute("UPDATE repo_syncs SET manifest=? WHERE id=?",params![manifest,sync_id])?;sync_id.to_string()}
-                    None=>{unfinished(db)?;let sync_id=id();db.execute("INSERT INTO repo_syncs VALUES(?,?,?,?,?,?,?,?)",params![sync_id,identifier,expected,"",manifest,metadata,"preparing",now()])?;sync_id}
-                };
-                return Ok(json!({"sync_id":sync_id,"manifest_complete":false,"files":files.len()}));
-            }
-            if s(&repository,"snapshot")!=expected {return Err(Error::conflict("Repository changed during scanning"));}
-            let files=json!(files);
-            let snapshot=digest(&files);
-            let outdated:i64=db.query_row("SELECT count(*) FROM repo_heads h LEFT JOIN repo_parses p ON p.repository_id=h.repository_id AND p.path=h.path AND p.sha256=h.sha256 WHERE h.repository_id=? AND (p.revision IS NULL OR p.revision NOT IN (?,?))",params![identifier,graphicle_memory::structure::REVISION,limited],|r|r.get(0))?;
-            if s(&repository,"snapshot")==snapshot && outdated==0 {
-                if let Some(sync_id)=continued {db.execute("DELETE FROM repo_syncs WHERE id=?",[sync_id])?;}
-                // Identical tree, possibly a new commit identity: the existing
-                // episode still gains the sha from this sync's metadata.
-                let metadata:Value=serde_json::from_str(&metadata)?;
-                let projection=crate::jobs::enqueue_projection(db,identifier,p,&snapshot,&metadata)?;
-                return Ok(json!({"snapshot":snapshot,"sync_id":null,"missing":[],"replayed":true,"projection_job":projection}));
-            }
-            let mut missing=Vec::new();
-            let mut exists=db.prepare_cached("SELECT EXISTS(SELECT 1 FROM repo_objects WHERE repository_id=? AND sha256=? AND bytes=?)")?;
-            for (name,item) in files.as_object().unwrap() {
-                if !exists.query_row(params![identifier,s(item,"sha256"),item["bytes"].as_i64()],|r|r.get::<_,bool>(0))? {missing.push(name.clone());}
-            }
-            drop(exists);
-            let manifest=graphicle_memory::text::canonical(&files);
-            let sync_id=match continued {
-                Some(sync_id)=>{db.execute("UPDATE repo_syncs SET snapshot=?,manifest=?,state='pending' WHERE id=?",params![snapshot,manifest,sync_id])?;sync_id.to_string()}
-                None=>{unfinished(db)?;let sync_id=id();db.execute("INSERT INTO repo_syncs VALUES(?,?,?,?,?,?,?,?)",params![sync_id,identifier,expected,snapshot,manifest,metadata,"pending",now()])?;sync_id}
-            };
-            Ok(json!({"snapshot":snapshot,"sync_id":sync_id,"missing":missing,"replayed":false}))
-        })
-    }
-    /// Send content for a pending sync (`sync.upload`): 1 to
-    /// [`crate::limits::UPLOAD_FILES`] files whose text matches the manifest,
-    /// at most [`crate::limits::REQUEST_BYTES`] of text unless it is one file.
-    pub fn sync_upload(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        let limits = self.limits()?;
-        self.authorized(workspace, token, "collect", |db, p| {
-            let repository = repo(db, p, string(args, "repository_id", 100)?)?;
-            let identifier = s(&repository, "id");
-            let sync = one(
-                db,
-                "SELECT * FROM repo_syncs WHERE repository_id=? AND id=?",
-                params![identifier, string(args, "sync_id", 100)?],
-            )?
-            .ok_or_else(|| Error::bad("Sync not found"))?;
-            if s(&sync, "state") != "pending" {
-                return Err(Error::conflict("Sync is not pending"));
-            }
-            let manifest: Value = serde_json::from_str(s(&sync, "manifest"))?;
-            let files = args["files"]
-                .as_array()
-                .filter(|v| !v.is_empty() && v.len() <= crate::limits::UPLOAD_FILES)
-                .ok_or_else(|| Error::bad("Upload 1–1,000 files"))?;
-            let mut accepted = Vec::new();
-            let mut sent = 0usize;
-            for file in files {
-                let name = path(string(file, "path", 1000)?)?;
-                let content = file["content"]
-                    .as_str()
-                    .filter(|v| v.len() <= limits.file_bytes && !v.contains('\0'))
-                    .ok_or_else(|| Error::bad("Invalid source text"))?;
-                sent += content.len();
-                if files.len() > 1 && sent > crate::limits::REQUEST_BYTES {
-                    return Err(Error::bad(
-                        "Upload at most 64 MiB of text per request, or a single file",
-                    ));
-                }
-                let sha = graphicle_memory::text::sha256(content.as_bytes());
-                if s(&manifest[name], "sha256") != sha
-                    || manifest[name]["bytes"].as_u64() != Some(content.len() as u64)
-                {
-                    return Err(Error::conflict("Source does not match its manifest"));
-                }
-                db.execute(
-                    "INSERT INTO repo_objects VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
-                    params![identifier, sha, content, content.len()],
-                )?;
-                accepted.push(name.to_string());
-            }
-            let bytes: i64 = db.query_row(
-                "SELECT coalesce(sum(bytes),0) FROM repo_objects WHERE repository_id=?",
-                [identifier],
-                |r| r.get(0),
-            )?;
-            let retained = limits.retained_bytes();
-            if usize::try_from(bytes).unwrap_or(usize::MAX) > retained {
-                return Err(Error::bad(format!(
-                    "Retained sources exceed {}, earlier versions included; prune earlier versions with storage.prune, or raise limits.project_bytes",
-                    crate::limits::size(retained)
-                )));
-            }
-            Ok(json!({"accepted":accepted,"snapshot_activated":false}))
-        })
-    }
-    /// Activate a pending sync's snapshot (`sync.commit`). New content is
-    /// analysed and chunked in batches outside the write lock; those rows are
-    /// keyed by content, so they stay invisible until the heads move in the
-    /// last transaction, and a commit that fails before it changes nothing a
-    /// reader sees. Analysis limits never fail it: a file past one is listed
-    /// under `limited`, and a file whose analysis fails under `skipped`, both
-    /// still searchable as text. Storage, integrity and authorization errors
-    /// fail it.
-    pub fn sync_commit(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        let limits = self.limits()?;
-        let analysis_limits = limits.analysis_request();
-        let limited = graphicle_memory::structure::limited_revision(&limits.analysis());
-        let current = [graphicle_memory::structure::REVISION, limited.as_str()];
-        // Plan the commit from a complete authorized snapshot.
-        let (sync, documents) = self.authorized(workspace, token, "collect", |db, p| {
-            let repository = repo(db, p, string(args, "repository_id", 100)?)?;
-            let sync = one(
-                db,
-                "SELECT * FROM repo_syncs WHERE repository_id=? AND id=?",
-                params![s(&repository, "id"), string(args, "sync_id", 100)?],
-            )?
-            .ok_or_else(|| Error::bad("Sync not found"))?;
-            match s(&sync, "state") {
-                "aborted" => return Err(Error::conflict("Sync was aborted")),
-                "preparing" => {
-                    return Err(Error::conflict(
-                        "Send the rest of the manifest before committing",
-                    ));
-                }
-                _ => {}
-            }
-            let manifest: Value = serde_json::from_str(s(&sync, "manifest"))?;
-            let identifier = s(&repository, "id");
-            // Analysis and chunking are pure functions of `(path, content)`
-            // and keyed by `(path, sha256)` in their tables, so an object
-            // whose rows already exist at the current revision is carried
-            // over; only new content is verified, loaded and parsed.
-            let mut documents: Vec<SyncDocument> = Vec::new();
-            let mut parsed = db.prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM repo_parses WHERE repository_id=? AND path=? AND sha256=? AND revision IN (?,?))",
-            )?;
-            let mut chunked = db.prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM repo_chunks WHERE repository_id=? AND path=? AND sha256=?)",
-            )?;
-            let mut exists = db.prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM repo_objects WHERE repository_id=? AND sha256=?)",
-            )?;
-            for (path, item) in manifest
-                .as_object()
-                .ok_or_else(|| Error::bad("Invalid stored manifest"))?
-            {
-                let sha = s(item, "sha256");
-                if !exists.query_row(params![identifier, sha], |r| r.get::<_, bool>(0))? {
-                    return Err(Error::conflict("Upload missing sources before committing"));
-                }
-                let analyzed: bool = parsed.query_row(
-                    params![identifier, path, sha, current[0], current[1]],
-                    |r| r.get(0),
-                )?;
-                let has_chunks: bool =
-                    chunked.query_row(params![identifier, path, sha], |r| r.get(0))?;
-                documents.push(SyncDocument {
-                    path: path.clone(),
-                    sha: sha.to_string(),
-                    analyze: !analyzed,
-                    chunk: !has_chunks,
-                });
-            }
-            Ok((sync, documents))
-        })?;
-        let work: Vec<&SyncDocument> = documents.iter().filter(|d| d.analyze || d.chunk).collect();
-        let mut start = 0;
-        while start < work.len() {
-            // Load a batch (integrity checked), then analyse and chunk it
-            // without holding the write lock.
-            let contents = self.authorized_read(workspace, token, "collect", |db, p| {
-                let repository = repo(db, p, string(args, "repository_id", 100)?)?;
-                let mut load = db.prepare_cached(
-                    "SELECT content FROM repo_objects WHERE repository_id=? AND sha256=?",
-                )?;
-                let (mut contents, mut bytes) = (Vec::new(), 0);
-                for document in &work[start..] {
-                    if contents.len() == COMMIT_BATCH_FILES || bytes >= crate::limits::REQUEST_BYTES
-                    {
-                        break;
-                    }
-                    let content: String = load
-                        .query_row(params![s(&repository, "id"), document.sha], |r| r.get(0))
-                        .optional()?
-                        .ok_or_else(|| {
-                            Error::conflict("Upload missing sources before committing")
-                        })?;
-                    if graphicle_memory::text::sha256(content.as_bytes()) != document.sha {
-                        return Err(Error::bad("Source integrity check failed"));
-                    }
-                    bytes += content.len();
-                    contents.push(content);
-                }
-                Ok(contents)
-            })?;
-            let batch = &work[start..start + contents.len()];
-            let rows: Vec<_> = batch
-                .iter()
-                .zip(&contents)
-                .map(|(document, content)| -> Result<_> {
-                    let analysis = if document.analyze {
-                        Some(analysis_row(
-                            &document.path,
-                            content,
-                            &analysis_limits,
-                            current,
-                        )?)
-                    } else {
-                        None
-                    };
-                    let chunks = if document.chunk {
-                        chunk_rows(&document.path, content)
-                    } else {
-                        Vec::new()
-                    };
-                    Ok((analysis, chunks))
-                })
-                .collect::<Result<_>>()?;
-            drop(contents);
-            self.authorized(workspace, token, "collect", |db, p| {
-                let repository = repo(db, p, string(args, "repository_id", 100)?)?;
-                let identifier = s(&repository, "id");
-                let state: String = db.query_row(
-                    "SELECT state FROM repo_syncs WHERE id=? AND repository_id=?",
-                    params![s(&sync, "id"), identifier],
-                    |r| r.get(0),
-                )?;
-                if state == "aborted" {
-                    return Err(Error::conflict("Sync was aborted"));
-                }
-                let mut insert_parse = db.prepare_cached("INSERT INTO repo_parses VALUES(?,?,?,?,?) ON CONFLICT(repository_id,path,sha256) DO UPDATE SET revision=excluded.revision,data=excluded.data")?;
-                let mut insert_chunk = db.prepare_cached("INSERT INTO repo_chunks(repository_id,path,sha256,line,end_line,index_text) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING")?;
-                for (document, (analysis, chunks)) in batch.iter().zip(&rows) {
-                    if let Some((revision, analysis)) = analysis {
-                        insert_parse.execute(params![identifier, document.path, document.sha, revision, analysis])?;
-                    }
-                    for (line, end_line, text) in chunks {
-                        insert_chunk.execute(params![identifier, document.path, document.sha, line, end_line, text])?;
-                    }
-                }
-                Ok(())
-            })?;
-            start += batch.len();
-        }
-        self.authorized(workspace,token,"collect",|db,p| {
-            let repository=repo(db,p,string(args,"repository_id",100)?)?;let identifier=s(&repository,"id");
-            let state:String=db.query_row("SELECT state FROM repo_syncs WHERE id=? AND repository_id=?",params![s(&sync,"id"),identifier],|r|r.get(0))?;
-            if state=="complete" {return Ok(json!({"snapshot":sync["snapshot"],"current_snapshot":repository["snapshot"],"replayed":true}));}
-            if state!="pending" || repository["snapshot"]!=sync["expected_snapshot"] {return Err(Error::conflict("A newer sync finished first"));}
-            let before=heads(db,identifier)?;
-            let changed:Vec<String>=documents.iter().filter(|d|before.get(&d.path)!=Some(&d.sha)).map(|d|d.path.clone()).collect();
-            let present:BTreeSet<&str>=documents.iter().map(|d|d.path.as_str()).collect();
-            let removed:Vec<_>=before.keys().filter(|path|!present.contains(path.as_str())).cloned().collect();
-            db.execute("DELETE FROM repo_heads WHERE repository_id=?",[identifier])?;
-            let mut insert_head=db.prepare_cached("INSERT INTO repo_heads VALUES(?,?,?)")?;
-            for document in &documents {insert_head.execute(params![identifier,document.path,document.sha])?;}
-            drop(insert_head);
-            db.execute("INSERT INTO repo_snapshots VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",params![identifier,s(&sync,"snapshot"),s(&sync,"manifest"),s(&sync,"metadata"),now()])?;
-            db.execute("UPDATE repo_projects SET snapshot=?,generation=generation+1,metadata=?,updated_at=? WHERE id=?",params![s(&sync,"snapshot"),s(&sync,"metadata"),now(),identifier])?;
-            db.execute("UPDATE repo_syncs SET state='complete' WHERE id=?",[s(&sync,"id")])?;
-            invalidate(db,identifier)?;
-            for path in changed.iter().chain(&removed) {crate::invalidation::file_changed(db,&p.workspace,identifier,path,"repository_commit")?;crate::observer::forget_source(db,&p.workspace,identifier,&format!("file:{path}"))?;}
-            let changed_paths:BTreeSet<&str>=changed.iter().map(String::as_str).collect();
-            for document in documents.iter().filter(|d|changed_paths.contains(d.path.as_str())) {crate::invalidation::record_file_chunks(db,&p.workspace,identifier,&document.path,&document.sha)?;}
-            event(db,identifier,"synced",json!({"snapshot":sync["snapshot"],"changed":changed,"removed":removed}))?;
-            // Every commit yields a graph episode labelled with its commit identity.
-            let metadata:Value=serde_json::from_str(s(&sync,"metadata")).unwrap_or(Value::Null);
-            let projection=crate::jobs::enqueue_projection(db,identifier,p,s(&sync,"snapshot"),&metadata)?;
-            // A head set that was already projected (a file edited, then restored) gets no new projection to clear the markers above.
-            crate::graph_projection::clear_stale_when_current(db,identifier)?;
-            let mut result=json!({"snapshot":sync["snapshot"],"changed":changed,"removed":removed,"files":documents.len(),"replayed":false,"projection_job":projection});
-            let (limited,skipped)=analysis_report(db,identifier)?;
-            if !limited.is_empty() {result["limited"]=json!(limited);}
-            if !skipped.is_empty() {result["skipped"]=json!(skipped);}
-            Ok(result)
         })
     }
 }
@@ -1707,14 +1229,14 @@ pub fn tables(db: &Connection) -> Result<Vec<String>> {
 fn schema_digest() -> String {
     let mut text = String::from(env!("CARGO_PKG_VERSION"));
     for part in [
-        include_str!("functions.sql"),
+        schema::FUNCTIONS,
         READERS,
-        include_str!("schema.sql"),
-        include_str!("workflow_schema.sql"),
-        include_str!("expansion_schema.sql"),
-        include_str!("projection_schema.sql"),
-        include_str!("temporal_schema.sql"),
-        include_str!("product_schema.sql"),
+        schema::SCHEMA,
+        schema::WORKFLOW,
+        schema::EXPANSION,
+        schema::PROJECTION,
+        schema::TEMPORAL,
+        schema::PRODUCT,
     ] {
         text.push_str(part);
     }
@@ -1919,6 +1441,15 @@ fn requirements_met(db: &Connection, credential: &str) -> Result<bool> {
         .iter()
         .all(|capability| capabilities[capability.as_str()] == true))
 }
+pub fn read_scope(workspace: &str, credential: &str, permission: &str) -> Scope {
+    Scope {
+        workspace: workspace.into(),
+        credential: credential.into(),
+        permission: permission.into(),
+        namespace: None,
+        repository: None,
+    }
+}
 pub fn repo(db: &Connection, p: &Principal, identifier: &str) -> Result<Value> {
     let mut row = one(
         db,
@@ -1933,14 +1464,10 @@ pub fn repo(db: &Connection, p: &Principal, identifier: &str) -> Result<Value> {
     Ok(row)
 }
 pub fn heads(db: &Connection, repository: &str) -> Result<BTreeMap<String, String>> {
-    Ok(rows(
-        db,
-        "SELECT path,sha256 FROM repo_heads WHERE repository_id=?",
-        [repository],
-    )?
-    .iter()
-    .map(|v| (s(v, "path").into(), s(v, "sha256").into()))
-    .collect())
+    Ok(graphicle_store_sql::sync::heads(db, repository)?
+        .into_iter()
+        .map(|head| (head.path, head.sha256))
+        .collect())
 }
 pub fn event(db: &Connection, repository: &str, kind: &str, value: Value) -> Result<()> {
     event_in(db, repository, None, kind, value)
@@ -2007,16 +1534,6 @@ pub(crate) fn namespace_write_lock(engine: crate::db::Engine) -> Option<&'static
     )
 }
 
-/// The statement that locks a namespace row for an erase or a restore.
-const NAMESPACE_ERASE_LOCK: &str =
-    "SELECT 1 FROM am_memory_namespaces WHERE workspace_id=? AND name=? FOR UPDATE";
-
-/// The statement that locks a namespace row for an erase or a restore, or
-/// `None` where the engine needs no row lock (SQLite).
-pub(crate) fn namespace_erase_lock(engine: crate::db::Engine) -> Option<&'static str> {
-    (engine == crate::db::Engine::Postgres).then_some(NAMESPACE_ERASE_LOCK)
-}
-
 /// Acquire a shared row lock (`FOR KEY SHARE`) on the namespace's row of
 /// `am_memory_namespaces` on PostgreSQL. Writes in one namespace share it and
 /// do not wait for each other; [`lock_namespace_for_erase`] (`FOR UPDATE`)
@@ -2045,12 +1562,9 @@ pub(crate) fn lock_namespace_for_erase(
     workspace: &str,
     namespace: &str,
 ) -> Result<()> {
-    if let Some(sql) = namespace_erase_lock(db.engine()) {
-        let _ = db
-            .query_row(sql, params![workspace, namespace], |r| r.get::<_, i64>(0))
-            .optional()?;
-    }
-    Ok(())
+    Ok(graphicle_store_sql::lifecycle::lock_namespace_for_erase(
+        db, workspace, namespace,
+    )?)
 }
 
 /// [`invalidate`] for a memory change in one scope: leaves other namespaces'
@@ -2072,103 +1586,19 @@ pub(crate) fn invalidate_scope(
 
 #[cfg(test)]
 mod namespace_lock_tests {
-    use super::{namespace_erase_lock, namespace_write_lock};
+    use super::namespace_write_lock;
     use crate::db::Engine;
 
     /// On PostgreSQL a namespace write takes `FOR KEY SHARE`, which does not
     /// conflict with itself, so requests and jobs of one namespace do not
-    /// serialize; an erase takes `FOR UPDATE`, which conflicts with it.
-    /// SQLite takes no row lock.
+    /// serialize; an erase takes `FOR UPDATE` (store-sql's lifecycle),
+    /// which conflicts with it. SQLite takes no row lock.
     #[test]
     fn namespace_writes_share_the_row_lock_and_erase_excludes_them() {
         let write = namespace_write_lock(Engine::Postgres).unwrap();
         assert!(write.ends_with(" FOR KEY SHARE"), "{write}");
         assert!(!write.contains("NO KEY UPDATE"), "{write}");
-        let erase = namespace_erase_lock(Engine::Postgres).unwrap();
-        assert!(erase.ends_with(" FOR UPDATE"), "{erase}");
-        assert!(!erase.contains("NO KEY"), "{erase}");
         assert_eq!(namespace_write_lock(Engine::Sqlite), None);
-        assert_eq!(namespace_erase_lock(Engine::Sqlite), None);
-    }
-}
-
-#[cfg(test)]
-mod analysis_row_tests {
-    use super::analysis_row;
-    use serde_json::{Value, json};
-
-    const REVISIONS: [&str; 2] = ["complete-revision", "limited-revision"];
-
-    #[test]
-    fn a_complete_analysis_keeps_the_structure_revision() {
-        let limits = crate::limits::Limits::default().analysis_request();
-        let (revision, data) =
-            analysis_row("main.py", "def main():\n    work()\n", &limits, REVISIONS).unwrap();
-        let analysis: Value = serde_json::from_str(&data).unwrap();
-        assert_eq!(revision, REVISIONS[0]);
-        assert_eq!(analysis["complete"], true, "{analysis}");
-        assert!(analysis.get("limited").is_none());
-    }
-
-    #[test]
-    fn a_limited_analysis_is_kept_under_the_limited_revision() {
-        let (revision, data) = analysis_row(
-            "main.py",
-            "def main():\n    one()\n    two()\n",
-            &json!({"calls":1}),
-            REVISIONS,
-        )
-        .unwrap();
-        let analysis: Value = serde_json::from_str(&data).unwrap();
-        assert_eq!(revision, REVISIONS[1]);
-        assert_eq!(analysis["limited"], "calls");
-        assert_eq!(analysis["calls"].as_array().unwrap().len(), 1);
-    }
-
-    /// Any other failure of a file's analysis records the file as skipped,
-    /// with the reason, instead of failing the sync (here the analysis
-    /// refuses its request).
-    #[test]
-    fn a_failed_analysis_is_recorded_as_skipped_with_its_reason() {
-        let (revision, data) = analysis_row(
-            "main.py",
-            "def main():\n    work()\n",
-            &json!({"calls":0}),
-            REVISIONS,
-        )
-        .unwrap();
-        let analysis: Value = serde_json::from_str(&data).unwrap();
-        assert_eq!(revision, REVISIONS[1]);
-        assert_eq!(
-            analysis["skipped"],
-            "Analysis limit calls must be a positive integer"
-        );
-        assert_eq!(analysis["complete"], false);
-        assert_eq!(analysis["symbols"], json!([]));
-        assert_eq!(
-            analysis["issues"][0],
-            "Not analysed: Analysis limit calls must be a positive integer; searchable as text only"
-        );
-    }
-
-    /// A failure that is not about the file is not cached as the file's.
-    #[test]
-    fn installation_failures_fail_and_transient_ones_are_retried() {
-        assert!(super::parser_unavailable(
-            "Bundled parser unavailable: rust"
-        ));
-        assert!(super::parser_unavailable("Parser grammar is incompatible"));
-        assert!(!super::parser_unavailable("Source contains syntax errors"));
-        assert!(super::transient_failure("Source parsing did not complete"));
-        assert!(super::transient_failure(
-            "Native operation failed; no result accepted"
-        ));
-        assert!(super::transient_failure(
-            "Source analysis failed: parse timeout exceeded"
-        ));
-        assert!(!super::transient_failure(
-            "Analysis limit calls must be a positive integer"
-        ));
     }
 }
 
@@ -2334,7 +1764,7 @@ mod credential_requirement_tests {
         let (_, plain_token) = grant("plain");
         let usable = |token: &str, permission: &str| {
             store
-                .authorized(workspace, token, permission, |_, _| Ok(()))
+                .write_as(&super::read_scope(workspace, token, permission), |_, _| Ok(()))
                 .is_ok()
         };
         let db = store.connect().unwrap();

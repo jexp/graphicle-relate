@@ -5,6 +5,8 @@
 use crate::db::{Connection, Value as DbValue, params};
 use crate::store::{self, Principal, Store, one, rows};
 use crate::{Error, Result, digest, now};
+use graphicle_store::Effect;
+use graphicle_store::lifecycle::Lifecycle;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,21 +24,6 @@ fn exists(db: &Connection, workspace: &str, namespace: &str) -> Result<Value> {
     one(db, "SELECT self_review,created_at,last_read_at,last_write_at FROM am_memory_namespaces WHERE workspace_id=? AND name=?",
         params![workspace,namespace])?.ok_or_else(||Error::bad("Memory namespace unavailable"))
 }
-fn predicate(table: &str, column: &str) -> String {
-    let inner = match column {
-        "memory_id" => {
-            "SELECT m.id FROM repo_memories m JOIN repo_projects p ON p.id=m.repository_id WHERE p.workspace_id=?"
-        }
-        "run_id" => {
-            "SELECT r.id FROM repo_runs r JOIN repo_projects p ON p.id=r.repository_id WHERE p.workspace_id=?"
-        }
-        "job_id" => {
-            "SELECT j.id FROM am_jobs j JOIN repo_projects p ON p.id=j.repository_id WHERE p.workspace_id=?"
-        }
-        _ => "SELECT id FROM repo_projects WHERE workspace_id=?",
-    };
-    format!("{table}.memory_namespace=? AND {table}.{column} IN ({inner})")
-}
 fn contents(db: &Connection, workspace: &str, namespace: &str) -> Result<Value> {
     let mut output = serde_json::Map::new();
     for &(table, column) in TABLES {
@@ -45,7 +32,7 @@ fn contents(db: &Connection, workspace: &str, namespace: &str) -> Result<Value> 
         }
         let sql = format!(
             "SELECT {table}.* FROM {table} WHERE {} ORDER BY 1",
-            predicate(table, column)
+            graphicle_store_sql::namespaced::predicate(table, column)
         );
         let mut items = rows(db, &sql, params![namespace, workspace])?;
         // Sort by canonical JSON so multi-column-PK tables (where column 1 is
@@ -381,7 +368,12 @@ fn restore(db: &Connection, workspace: &str, namespace: &str, input: &Value) -> 
 /// publication) and its key space in the embedding cache; and revoke its keys.
 /// The namespace itself stays, with its `self_review` policy, so that its
 /// archive can be imported again; new keys for it are the owner's to make.
-fn erase(db: &Connection, p: &Principal, namespace: &str) -> Result<(Value, BTreeSet<String>)> {
+/// The deletion itself is `Lifecycle::delete_namespace`; this edge
+/// snapshots the namespace's rows (the plan the method needs and the
+/// answer's counts), forgets the embedding-cache key space first (another
+/// file: deleted first, so a failure here leaves the namespace as it was)
+/// and revokes the keys through the edition's and extensions' hooks.
+fn erase(db: &Connection, p: &Principal, namespace: &str) -> Result<(Value, Vec<Effect>)> {
     exists(db, &p.workspace, namespace)?;
     // On PostgreSQL, serialize against any in-flight write in `namespace` so
     // no READ COMMITTED transaction that authorized earlier can commit a row
@@ -402,100 +394,62 @@ fn erase(db: &Connection, p: &Principal, namespace: &str) -> Result<(Value, BTre
         .flat_map(|rows| rows.as_array().into_iter().flatten())
         .filter_map(|row| row["repository_id"].as_str().map(str::to_string))
         .collect();
-    let mut removed: BTreeMap<String, usize> = BTreeMap::new();
-    for (repository, ids) in &keys {
-        crate::deletion::strip_memory_references(
-            db,
-            &p.workspace,
-            repository,
-            ids,
-            Some(Some(namespace)),
-            &mut removed,
-        )?;
-    }
-    // Remove dependency-index entries and stale markers for the namespace's
-    // cached model answers and its wiki articles across the workspace.
-    for cached in records["am_model_cache"].as_array().into_iter().flatten() {
-        let key = format!(
-            "{}:{}",
-            store::s(cached, "repository_id"),
-            store::s(cached, "request_hash")
-        );
-        crate::invalidation::forget_dependent(
-            db,
-            &p.workspace,
-            (crate::invalidation::ANSWER, &key),
-        )?;
-        crate::invalidation::clear_stale(db, &p.workspace, crate::invalidation::ANSWER, &key)?;
-    }
-    for project in rows(
-        db,
-        "SELECT id FROM repo_projects WHERE workspace_id=? ORDER BY id",
-        [&p.workspace],
-    )? {
-        let wiki_prefix = format!("wiki:{}:namespace:{namespace}:", store::s(&project, "id"));
-        db.execute(
-            "DELETE FROM gf_dependencies WHERE workspace=?1 AND dependent_kind=?2 AND substr(dependent_id,1,length(?3))=?3",
-            params![&p.workspace, crate::invalidation::SUMMARY, &wiki_prefix],
-        )?;
-        crate::invalidation::clear_stale_prefix(
-            db,
-            &p.workspace,
-            crate::invalidation::SUMMARY,
-            &wiki_prefix,
-        )?;
-    }
-    for &(table, column) in TABLES.iter().rev() {
-        if !store::table_exists(db, table)? {
-            continue;
-        }
-        let sql = format!("DELETE FROM {table} WHERE {}", predicate(table, column));
-        let count = db.execute(&sql, params![namespace, &p.workspace])?;
-        if count > 0 {
-            *removed.entry(table.to_string()).or_default() += count;
-        }
-    }
-    let remaining = contents(db, &p.workspace, namespace)?;
-    let remaining_count = total(&remaining);
-    if remaining_count != 0 {
-        return Err(Error::conflict("Namespace deletion left database residue"));
-    }
-    // The namespace's keys go with its memory: a key left valid would write
-    // into the emptied namespace, or read an import of it.
-    let credentials = rows(
-        db,
-        "SELECT id FROM credentials WHERE workspace_id=? AND memory_namespace=? AND revoked_at IS NULL ORDER BY id",
-        params![p.workspace, namespace],
-    )?;
-    for credential in &credentials {
-        store::revoke_credential(db, &p.workspace, store::s(credential, "id"))?;
-    }
-    for repository in &projects {
-        crate::projection::enqueue(db, repository, "memory_namespace_deleted")?;
-    }
-    // Outside this transaction (another file, or another schema): deleted
-    // first, so that a failure here leaves the namespace as it was.
+    let cached_answers = records["am_model_cache"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|cached| {
+            (
+                store::s(cached, "repository_id").to_string(),
+                store::s(cached, "request_hash").to_string(),
+            )
+        })
+        .collect();
     let cache = crate::embedding_cache::forget_namespace(&p.workspace, namespace)?;
-    let receipt = crate::deletion::namespace_receipt(
-        db,
-        p,
-        namespace,
-        json!({"rule":"owner_namespace_cascade","sha256":digest(&records)}),
-        json!(removed),
-        &keys,
-        json!({"namespace_rows":remaining_count}),
-        &projects,
-        json!({"credentials_revoked":credentials.len(),
-            "embedding_cache":cache.map_or(json!("not_configured"), |n| json!({"entries_removed":n}))}),
-    )?;
-    db.execute(
-        "UPDATE am_memory_namespaces SET last_write_at=? WHERE workspace_id=? AND name=?",
-        params![now(), p.workspace, namespace],
-    )?;
-    Ok((
-        json!({"deleted":total(&records),"remaining":remaining_count,
-        "credentials_revoked":credentials.len(),"receipt":receipt}),
+    let plan = graphicle_store::lifecycle::NamespaceErase {
+        records_digest: digest(&records),
+        records_total: total(&records),
+        memories: keys,
         projects,
+        cached_answers,
+    };
+    let embedding = match cache {
+        None => graphicle_store::lifecycle::EmbeddingCacheOutcome::NotConfigured,
+        Some(entries) => graphicle_store::lifecycle::EmbeddingCacheOutcome::EntriesRemoved(entries),
+    };
+    let retained = crate::deletion::retained(db)?;
+    let history = crate::deletion::history(db)?;
+    let mut revoke = |credential: &str| {
+        store::revoke_credential(db, &p.workspace, credential)
+            .map(|_| ())
+            .map_err(graphicle_store::StoreError::from)
+    };
+    let outcome = db
+        .delete_namespace(
+            &crate::deletion::gscope(p, None),
+            namespace,
+            &plan,
+            embedding,
+            &retained,
+            &history,
+            &mut revoke,
+        )
+        .map_err(Error::from)?;
+    let report = outcome.value;
+    let mut effects = outcome.effects;
+    effects.extend(
+        report
+            .projects
+            .iter()
+            .map(|repository| Effect::ClearMemoryCache {
+                repository: repository.clone(),
+            }),
+    );
+    let receipt: Value = serde_json::from_str(&report.receipt.detail).map_err(Error::bad)?;
+    Ok((
+        json!({"deleted":report.records_total,"remaining":0,
+        "credentials_revoked":report.credentials_revoked,"receipt":receipt}),
+        effects,
     ))
 }
 
@@ -519,25 +473,22 @@ impl Store {
         namespace: &str,
         args: &Value,
     ) -> Result<Value> {
-        self.authorized(workspace, token, "admin", |db, p| {
+        self.write_as(&crate::store::read_scope(workspace, token, "admin"), |db, p| {
             authorize(p, namespace)?;
             restore(db, workspace, namespace, args)
         })
     }
     pub fn namespace_delete(&self, workspace: &str, token: &str, namespace: &str) -> Result<Value> {
-        let (mut result, projects) = self.authorized(workspace, token, "admin", |db, p| {
+        let (mut result, effects) = self.write_as(&crate::store::read_scope(workspace, token, "admin"), |db, p| {
             authorize(p, namespace)?;
             erase(db, p, namespace)
         })?;
-        // Forget the namespace's cached vectors again now that the erase is
-        // committed: an `embed` job that wrote them after the forget inside
-        // the transaction, and checked its job before the commit, found it
-        // still live. Any later write finds the job gone and forgets them
-        // itself (`jobs::forget_cached_if_erased`).
-        let _ = crate::embedding_cache::forget_namespace(workspace, namespace);
-        for repository in &projects {
-            graphicle_memory::cache::clear(repository).map_err(Error::bad)?;
-        }
+        // The effects forget the namespace's cached vectors again now that
+        // the erase is committed: an `embed` job that wrote them after the
+        // forget inside the transaction, and checked its job before the
+        // commit, found it still live. Any later write finds the job gone
+        // and forgets them itself (`jobs::forget_cached_if_erased`).
+        crate::effects::run(self, graphicle_store::Outcome::new((), effects));
         result["storage"] = crate::deletion::checkpoint(self)?;
         Ok(result)
     }

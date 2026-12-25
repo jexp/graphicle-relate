@@ -36,11 +36,9 @@
 //! identifiers (`gh?_`, `pa-`, `re_`) need the mix of letters and digits that
 //! generated keys have. Applying the rules to their own output changes
 //! nothing, so stored turns can be cleaned again safely.
-use crate::db::{Connection, params};
-use crate::{
-    Result,
-    store::{rows, s},
-};
+use crate::db::Connection;
+use crate::Result;
+use graphicle_store::capture::{CaptureStore, CaptureTable};
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -668,23 +666,6 @@ fn rework(content: &str, metadata: &str) -> Option<(String, String, bool)> {
     Some((content_out, metadata.to_string(), changed))
 }
 
-/// Capture connectors (`kind='jsonl'`, named [`super::CONNECTOR_NAME`]) and
-/// their repositories.
-fn capture_connectors(db: &Connection) -> Result<Vec<Value>> {
-    rows(
-        db,
-        "SELECT id,repository_id FROM am_connectors WHERE kind='jsonl' AND name=? ORDER BY id",
-        [super::CONNECTOR_NAME],
-    )
-}
-
-/// Captured turns of a connector table not yet under these rules: document
-/// ids of a client's turns (`claude-code:`, `codex:`, `muse:`) whose metadata
-/// records no [`REDACTION_RULES`].
-fn pending_filter() -> &'static str {
-    "(id LIKE 'claude-code:%' OR id LIKE 'codex:%' OR id LIKE 'muse:%') AND metadata NOT LIKE ?"
-}
-
 fn rules_pattern() -> String {
     format!("%\"redaction_rules\":\"{REDACTION_RULES}\"%")
 }
@@ -697,17 +678,9 @@ pub fn redaction_pending(db: &Connection) -> Result<bool> {
         return Ok(false);
     }
     let pattern = rules_pattern();
-    for connector in capture_connectors(db)? {
-        for table in ["am_connector_docs", "am_connector_stage"] {
-            let found = rows(
-                db,
-                &format!(
-                    "SELECT 1 AS yes FROM {table} WHERE connector_id=? AND {} LIMIT 1",
-                    pending_filter()
-                ),
-                params![s(&connector, "id"), pattern],
-            )?;
-            if !found.is_empty() {
+    for connector in db.capture_connectors(super::CONNECTOR_NAME)? {
+        for table in [CaptureTable::Documents, CaptureTable::Stage] {
+            if db.has_unredacted_turn(table, &connector.id, &pattern)? {
                 return Ok(true);
             }
         }
@@ -731,46 +704,24 @@ pub fn redact_stored(db: &Connection) -> Result<usize> {
     let db = &*transaction;
     // Take the write lock before reading (a write statement first), so a
     // concurrent open waits for this one instead of failing on upgrade.
-    db.execute(
-        "UPDATE am_connectors SET state=state WHERE kind='jsonl' AND name=?",
-        [super::CONNECTOR_NAME],
-    )?;
+    db.lock_capture_connectors(super::CONNECTOR_NAME)?;
     let pattern = rules_pattern();
     let mut cleaned = 0;
-    for connector in capture_connectors(db)? {
-        let identifier = s(&connector, "id");
-        let repository = s(&connector, "repository_id");
+    for connector in db.capture_connectors(super::CONNECTOR_NAME)? {
+        let identifier = &connector.id;
+        let repository = &connector.repository;
         let workspace = crate::invalidation::workspace_of(db, repository)?;
         let mut repository_changed = false;
-        let documents = rows(
-            db,
-            &format!(
-                "SELECT id FROM am_connector_docs WHERE connector_id=? AND {} ORDER BY id",
-                pending_filter()
-            ),
-            params![identifier, pattern],
-        )?;
-        for document in documents {
-            let id = s(&document, "id");
-            let Some(row) = rows(
-                db,
-                "SELECT content,metadata FROM am_connector_docs WHERE connector_id=? AND id=?",
-                params![identifier, id],
-            )?
-            .into_iter()
-            .next() else {
+        let documents = db.unredacted_documents(identifier, &pattern)?;
+        for id in &documents {
+            let Some(row) = db.turn_text(identifier, id)? else {
                 continue;
             };
-            let Some((content, metadata, changed)) =
-                rework(s(&row, "content"), s(&row, "metadata"))
-            else {
+            let Some((content, metadata, changed)) = rework(&row.content, &row.metadata) else {
                 continue;
             };
             let sha = graphicle_memory::text::sha256(content.as_bytes());
-            db.execute(
-                "UPDATE am_connector_docs SET content=?,sha256=?,metadata=? WHERE connector_id=? AND id=?",
-                params![content, sha, metadata, identifier, id],
-            )?;
+            db.rewrite_turn(identifier, id, &content, &sha, &metadata)?;
             redact_versions(db, identifier, id)?;
             if changed {
                 let source = crate::invalidation::connector_document_id(identifier, id);
@@ -786,27 +737,21 @@ pub fn redact_stored(db: &Connection) -> Result<usize> {
             cleaned += 1;
         }
         // Copies staged by an import that never finished.
-        for row in rows(
-            db,
-            &format!(
-                "SELECT scan_id,id,content,metadata FROM am_connector_stage WHERE connector_id=? AND {}",
-                pending_filter()
-            ),
-            params![identifier, pattern],
-        )? {
-            if let Some((content, metadata, _)) = rework(s(&row, "content"), s(&row, "metadata")) {
+        for row in db.unredacted_staged(identifier, &pattern)? {
+            if let Some((content, metadata, _)) = rework(&row.content, &row.metadata) {
                 let sha = graphicle_memory::text::sha256(content.as_bytes());
-                db.execute(
-                    "UPDATE am_connector_stage SET content=?,sha256=?,metadata=? WHERE connector_id=? AND scan_id=? AND id=?",
-                    params![content, sha, metadata, identifier, s(&row, "scan_id"), s(&row, "id")],
+                db.rewrite_staged_turn(
+                    identifier,
+                    &row.scan,
+                    &row.id,
+                    &content,
+                    &sha,
+                    &metadata,
                 )?;
             }
         }
         if repository_changed {
-            db.execute(
-                "DELETE FROM am_model_cache WHERE repository_id=?",
-                [repository],
-            )?;
+            db.forget_model_cache(repository)?;
             crate::store::invalidate(db, repository)?;
         }
     }
@@ -818,33 +763,17 @@ pub fn redact_stored(db: &Connection) -> Result<usize> {
 /// version's key includes its text's digest: when two versions become the
 /// same text, one row is kept.
 fn redact_versions(db: &Connection, connector: &str, document: &str) -> Result<()> {
-    for row in rows(
-        db,
-        "SELECT sha256,content,metadata FROM am_connector_versions WHERE connector_id=? AND id=? ORDER BY created_at,sha256",
-        params![connector, document],
-    )? {
-        let old = s(&row, "sha256");
-        let Some((content, metadata, _)) = rework(s(&row, "content"), s(&row, "metadata")) else {
+    for row in db.turn_versions(connector, document)? {
+        let old = &row.sha256;
+        let Some((content, metadata, _)) = rework(&row.content, &row.metadata) else {
             continue;
         };
         let sha = graphicle_memory::text::sha256(content.as_bytes());
-        let taken = sha != old
-            && !rows(
-                db,
-                "SELECT 1 AS yes FROM am_connector_versions WHERE connector_id=? AND id=? AND sha256=?",
-                params![connector, document, sha],
-            )?
-            .is_empty();
+        let taken = sha != *old && db.turn_version_exists(connector, document, &sha)?;
         if taken {
-            db.execute(
-                "DELETE FROM am_connector_versions WHERE connector_id=? AND id=? AND sha256=?",
-                params![connector, document, old],
-            )?;
+            db.drop_turn_version(connector, document, old)?;
         } else {
-            db.execute(
-                "UPDATE am_connector_versions SET sha256=?,content=?,metadata=? WHERE connector_id=? AND id=? AND sha256=?",
-                params![sha, content, metadata, connector, document, old],
-            )?;
+            db.rewrite_turn_version(connector, document, old, &sha, &content, &metadata)?;
         }
     }
     Ok(())

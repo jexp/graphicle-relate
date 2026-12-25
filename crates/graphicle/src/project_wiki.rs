@@ -246,14 +246,16 @@ pub struct Target {
 /// The project of `requested`, brought up to date with its folder first.
 pub fn target(store: &Store, config: &model::Config, requested: Option<String>) -> Result<Target> {
     let (session, project, folder) = crate::cli::long_context_target(store, config, requested)?;
-    let (name, namespace) =
-        store.authorized_read(&session.workspace, &session.capability, "read", |db, p| {
+    let (name, namespace) = store.read_as(
+        &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+        |db, p| {
             let repository = crate::store::repo(db, p, &project)?;
             Ok((
                 s(&repository, "name").to_string(),
                 p.memory_scope().bind().map(str::to_string),
             ))
-        })?;
+        },
+    )?;
     Ok(Target {
         session,
         project,
@@ -1583,10 +1585,12 @@ async fn write(store: &Store, config: &model::Config, args: WriteArgs, update: b
         .or_else(|| manifest.settings["budget"].as_u64())
         .unwrap_or(DEFAULT_BUDGET)
         .clamp(1_000, 200_000);
-    let (found, all_inputs) = store.authorized_read(
-        &target.session.workspace,
-        &target.session.capability,
-        "read",
+    let (found, all_inputs) = store.read_as(
+        &crate::store::read_scope(
+            &target.session.workspace,
+            &target.session.capability,
+            "read",
+        ),
         |db, p| {
             let found = wiki_areas(
                 db,

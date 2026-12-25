@@ -4,13 +4,13 @@
 //! ranking and packing settings survive each initial and follow-up search.
 //! Local scorers use the same implementation as interactive context, with
 //! pinned profiles, job reservations and actual CPU usage in the ledger.
-use crate::db::params;
 use crate::{
     Error, Result, digest, id, integer,
     jobs::{self, Job, Worker},
-    model, now, query,
-    store::one,
+    model, query,
 };
+use graphicle_store::StoreError;
+use graphicle_store::ledger::{CallReservation, ModelLedger, ReserveRequest, Settlement};
 use serde_json::{Value, json};
 
 const PROFILES: [&str; 1] = ["local_reranker_profile"];
@@ -153,7 +153,7 @@ pub(crate) fn context(
     let graph = if args["graph_retrieval"] == false {
         crate::code_graph_arm::Arm::skipped("disabled")
     } else {
-        jobs::guarded_read(&worker.store, job, |db, _, _| {
+        jobs::read(&worker.store, job, |db, _, _| {
             let question = crate::string(&args, "question", 8000)?;
             // The arm reads a code question's content, and leaves document
             // nodes out for it as for `doc_links: false`, as `context` does.
@@ -225,46 +225,43 @@ pub(crate) fn context(
         }
     }
     let active = usize::from(candidates > 0) * selected.len();
-    let reserved: usize = selected.iter().map(|(_, _, _, tokens, _)| *tokens).sum();
     if active > 0 {
-        jobs::guarded(&worker.store, job, |db, _, _| {
-            jobs::renew(db, job)?;
-            let totals = one(db, "SELECT count(*) AS calls,coalesce(sum(input_reserved),0) AS input FROM am_call_reservations WHERE job_id=?", [&job.id])?.unwrap();
-            if totals["calls"].as_u64().unwrap_or(0) + (active + reserve) as u64
-                > job.payload["max_calls"].as_u64().unwrap_or(4)
-                || totals["input"].as_u64().unwrap_or(0) + reserved as u64
-                    > job.payload["max_input_tokens"].as_u64().unwrap_or(64000)
-            {
-                return Err(Error::bad(
-                    "Local retrieval budget exhausted; keep room for the answer",
-                ));
-            }
-            for (field, profile, key, tokens, call) in &selected {
-                let hash = digest(
+        jobs::read(&worker.store, job, |_, _, _| Ok(()))?;
+        let calls = selected
+            .iter()
+            .map(|(field, profile, key, tokens, call)| CallReservation {
+                id: call.clone(),
+                request_hash: digest(
                     &json!({"kind":field,"profile":key,"source_state":snapshot.state,
                     "principal":job.principal_hash,"repository":job.repository,"arguments":args,"rankings":rankings}),
-                );
-                db.execute("INSERT INTO am_call_reservations(id,job_id,request_hash,state,input_reserved,output_reserved,created_at,memory_namespace) VALUES(?,?,?,'started',?,0,?,(SELECT memory_namespace FROM am_jobs WHERE id=?2))",
-                    params![call,job.id,hash,tokens,now()])?;
-                db.execute(
-                    "INSERT INTO am_model_calls(id,repository_id,job_id,provider,model,request_hash,input_tokens,output_tokens,elapsed_ms,cached,created_at,memory_namespace) VALUES(?,?,?,?,?,?,?,?,?,?,?,(SELECT memory_namespace FROM am_jobs WHERE id=?3))",
-                    params![
-                        call,
-                        job.repository,
-                        job.id,
-                        profile.protocol,
-                        profile.model,
-                        hash,
-                        0,
-                        0,
-                        0,
-                        0,
-                        now()
-                    ],
-                )?;
-            }
-            Ok(())
-        })?;
+                ),
+                provider: profile.protocol.clone(),
+                model: profile.model.clone(),
+                input_reserved: *tokens as u64,
+                output_reserved: 0,
+                recorded_input: 0,
+            })
+            .collect();
+        worker
+            .store
+            .model_ledger()
+            .reserve(
+                &job.id,
+                jobs::leased_by(job),
+                &ReserveRequest {
+                    limits: jobs::limits(job),
+                    spare_calls: reserve as u64,
+                    output_floor: None,
+                    cache: None,
+                    calls,
+                },
+            )
+            .map_err(|error| match error {
+                StoreError::Exhausted(_) => {
+                    Error::bad("Local retrieval budget exhausted; keep room for the answer")
+                }
+                other => jobs::edge(other),
+            })?;
     }
     let profile = |field: &str| {
         selected
@@ -283,25 +280,34 @@ pub(crate) fn context(
         lookup.as_ref(),
     );
     if active > 0 {
-        worker.store.transaction(|db| {
-            for (_, _, _, _, call) in &selected {
-                match &result {
+        let outcomes: Vec<_> = selected
+            .iter()
+            .map(|(_, _, _, _, call)| {
+                let outcome = match &result {
                     Ok(packet) => {
                         let usage = &packet["local_reranker"];
-                        let tokens = usage["input_tokens"].as_u64().unwrap_or(0);
-                        let elapsed = usage["elapsed_ms"].as_f64().unwrap_or(0.0);
-                        db.execute("UPDATE am_call_reservations SET state='finished',input_reserved=?,usage_reported=1,finished_at=? WHERE id=?",
-                            params![tokens,now(),call])?;
-                        db.execute("UPDATE am_model_calls SET input_tokens=?,elapsed_ms=? WHERE id=?",params![tokens,elapsed,call])?;
+                        Settlement::Finished {
+                            input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
+                            output_tokens: None,
+                            elapsed_ms: usage["elapsed_ms"].as_f64().unwrap_or(0.0) as u64,
+                            model: None,
+                            usage_reported: true,
+                        }
                     }
-                    Err(error) => {
-                        db.execute("UPDATE am_call_reservations SET state='unknown_usage',error=?,finished_at=? WHERE id=?",params![error.message,now(),call])?;
-                        db.execute("UPDATE am_model_calls SET elapsed_ms=? WHERE id=?",params![started.elapsed().as_millis() as u64,call])?;
-                    }
-                }
-            }
-            Ok(())
-        })?;
+                    Err(error) => Settlement::UnknownUsage {
+                        error: error.message.clone(),
+                        elapsed_ms: Some(started.elapsed().as_millis() as u64),
+                        model: None,
+                    },
+                };
+                (call.clone(), outcome)
+            })
+            .collect();
+        worker
+            .store
+            .model_ledger()
+            .settle(&outcomes)
+            .map_err(jobs::edge)?;
     }
     let mut packet = result?;
     for (_, profile, key, _, _) in &selected {
@@ -311,7 +317,7 @@ pub(crate) fn context(
             ));
         }
     }
-    jobs::guarded_read(&worker.store, job, |_, _, _| Ok(()))?;
+    jobs::read(&worker.store, job, |_, _, _| Ok(()))?;
     packet["local_retrieval_job_calls"] = json!(active);
     Ok(packet)
 }

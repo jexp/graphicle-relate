@@ -4,7 +4,6 @@ use crate::db::{Engine, params};
 use crate::{
     Error, Result,
     api::{self, App},
-    request_tally,
     store::{Store, one, repo, rows, s},
 };
 use axum::{
@@ -17,6 +16,8 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{Datelike, Utc};
+use graphicle_store::StoreError;
+use graphicle_store::usage::{RequestOutcome, UsageMeter, UsageReports};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -110,7 +111,9 @@ async fn commands(
     let w = workspace.clone();
     let c = capability.clone();
     blocking(move || {
-        store.authorized_read(&w, &c, "read", |db, p| repo(db, p, &repository).map(|_| ()))
+        store.read_as(&crate::store::read_scope(&w, &c, "read"), |db, p| {
+            repo(db, p, &repository).map(|_| ())
+        })
     })
     .await?;
     // The one admission, as the command routes (`crate::metering::admit`):
@@ -214,14 +217,7 @@ fn limits(
     db: &crate::db::Connection,
     workspace: &str,
 ) -> Result<(Option<u64>, Option<u64>, Option<u64>)> {
-    let budget = one(
-        db,
-        "SELECT monthly_request_budget AS value FROM am_product_policy WHERE workspace_id=?",
-        [workspace],
-    )?
-    .and_then(|r| r["value"].as_u64());
-    // An installed extension may set an allowance (a plan, for example);
-    // the lowest of them and the owner's own budget applies.
+    let budget = db.request_budget(workspace)?;
     let allocation = crate::extension::installed().request_allowance(db, workspace)?;
     Ok((
         budget,
@@ -236,45 +232,50 @@ fn limits(
 impl Store {
     /// Read the retained original cited by a graph episode, never today's same-named file.
     pub fn graph_source(&self, workspace: &str, cap: &str, args: &Value) -> Result<Value> {
-        self.authorized_read(workspace, cap, "read", |db, p| {
-            let repository = repo(db, p, crate::string(args, "repository_id", 100)?)?;
-            let identifier = s(&repository, "id");
-            let path = crate::store::client_path(crate::string(args, "path", 4096)?)?;
-            let path: &str = &path;
-            let episode = crate::graph_projection::resolve_episode(
-                db,
-                workspace,
-                identifier,
-                crate::string(args, "episode", 128)?,
-            )?;
-            let heads = crate::graph_projection::episode_heads(db, identifier, &episode)?
-                .ok_or_else(|| Error::bad("The cited episode has no retained source manifest"))?;
-            let sha = heads
-                .get(path)
-                .ok_or_else(|| Error::bad("File absent from the cited graph episode"))?;
-            let original = one(
-                db,
-                "SELECT content FROM repo_objects WHERE repository_id=? AND sha256=?",
-                params![identifier, sha],
-            )?
-            .ok_or_else(|| Error::bad("The cited original was removed"))?;
-            let content = s(&original, "content");
-            if graphicle_memory::text::sha256(content.as_bytes()) != *sha {
-                return Err(Error::bad("Historical source integrity check failed"));
-            }
-            let source = json!({"id":format!("file:{path}"),"path":path,"title":path,
+        self.read_as(
+            &crate::store::read_scope(workspace, cap, "read"),
+            |db, p| {
+                let repository = repo(db, p, crate::string(args, "repository_id", 100)?)?;
+                let identifier = s(&repository, "id");
+                let path = crate::store::client_path(crate::string(args, "path", 4096)?)?;
+                let path: &str = &path;
+                let episode = crate::graph_projection::resolve_episode(
+                    db,
+                    workspace,
+                    identifier,
+                    crate::string(args, "episode", 128)?,
+                )?;
+                let heads = crate::graph_projection::episode_heads(db, identifier, &episode)?
+                    .ok_or_else(|| {
+                        Error::bad("The cited episode has no retained source manifest")
+                    })?;
+                let sha = heads
+                    .get(path)
+                    .ok_or_else(|| Error::bad("File absent from the cited graph episode"))?;
+                let original = one(
+                    db,
+                    "SELECT content FROM repo_objects WHERE repository_id=? AND sha256=?",
+                    params![identifier, sha],
+                )?
+                .ok_or_else(|| Error::bad("The cited original was removed"))?;
+                let content = s(&original, "content");
+                if graphicle_memory::text::sha256(content.as_bytes()) != *sha {
+                    return Err(Error::bad("Historical source integrity check failed"));
+                }
+                let source = json!({"id":format!("file:{path}"),"path":path,"title":path,
                 "sha256":sha,"version":sha,"episode":episode,"source_kind":"repository_file",
                 "content":content,"authority":"historical_original_source"});
-            let mut result = crate::memory::read_source(&source, args)?;
-            result["episode"] = json!(episode);
-            Ok(result)
-        })
+                let mut result = crate::memory::read_source(&source, args)?;
+                result["episode"] = json!(episode);
+                Ok(result)
+            },
+        )
     }
 
     pub fn product_overview(&self, workspace: &str, cap: &str, repository: &str) -> Result<Value> {
         // Source and memory counts use the same ACL-filtered snapshot as retrieval.
         let status = self.project_status(workspace, cap, &json!({"repository_id":repository}))?;
-        self.authorized_read(workspace, cap, "read", |db, p| {
+        self.read_as(&crate::store::read_scope(workspace, cap, "read"), |db, p| {
             let repository = repo(db, p, repository)?;
             let identifier = s(&repository, "id");
             let latest = one(db,
@@ -328,53 +329,48 @@ impl Store {
                     })?,
             )
         };
-        self.authorized(workspace, cap, "admin", |db, p| {
-            // This is a customer-selected cap, not a billing entitlement.
-            db.execute("INSERT INTO am_product_policy(workspace_id,monthly_request_budget,updated_at) VALUES(?,?,?)
-                ON CONFLICT(workspace_id) DO UPDATE SET monthly_request_budget=excluded.monthly_request_budget,updated_at=excluded.updated_at",
-                params![p.workspace,limit,crate::now()])?;
-            Ok(json!({"monthly_requests":limit,"effective_limit":limits(db,&p.workspace)?.2}))
-        })
+        self.write_as(
+            &crate::store::read_scope(workspace, cap, "admin"),
+            |db, p| {
+                db.set_request_budget(&p.workspace, limit, &crate::now())?;
+                Ok(json!({"monthly_requests":limit,"effective_limit":limits(db,&p.workspace)?.2}))
+            },
+        )
     }
 
     pub fn product_usage(&self, workspace: &str, cap: &str) -> Result<Value> {
         // The owner first, with a read; then this process's served counts,
         // briefly, so the report holds them. What a busy store leaves is
         // reported as `unrecorded_tokens` (`metering::flush_briefly`).
-        self.authorized_read(workspace, cap, "admin", |_, _| Ok(()))?;
+        self.read_as(
+            &crate::store::read_scope(workspace, cap, "admin"),
+            |_, _| Ok(()),
+        )?;
         crate::metering::flush_briefly(self).ok();
-        // SQLite: this process's held request counts, briefly; what a busy
-        // store leaves is added below as `unrecorded_requests`.
         if self.engine() == Engine::Sqlite {
-            let _ = request_tally::write(self, REPORT_WAIT, |_| Ok(((), None)));
+            let _ = self.pool.flush_requests(REPORT_WAIT);
         }
-        self.authorized_read(workspace, cap, "admin", |db, p| {
+        self.read_as(&crate::store::read_scope(workspace, cap, "admin"), |db, p| {
             let period = month();
             let start = format!("{period}-01");
-            let daily = rows(db, "SELECT day,requests,errors,elapsed_ms FROM am_usage WHERE workspace_id=? AND day>=? ORDER BY day",
-                params![p.workspace,start])?;
-            let held = request_tally::requests_since(self, &p.workspace, &start);
-            let requests:u64 = daily.iter().filter_map(|d| d["requests"].as_u64()).sum::<u64>().saturating_add(held);
-            let errors:u64 = daily.iter().filter_map(|d| d["errors"].as_u64()).sum();
+            let month_usage = db.month_usage(&p.workspace, &start)?;
+            let held = self.pool.held_requests_since(&p.workspace, &start);
+            let requests: u64 = month_usage
+                .daily
+                .iter()
+                .map(|d| d.requests)
+                .sum::<u64>()
+                .saturating_add(held);
+            let errors: u64 = month_usage.daily.iter().map(|d| d.errors).sum();
             let (budget, allowance, effective) = limits(db, &p.workspace)?;
-            let models = one(db,
-                "SELECT count(*) AS calls,coalesce(sum(input_tokens),0) AS input_tokens,coalesce(sum(output_tokens),0) AS output_tokens
-                 FROM am_model_calls c JOIN repo_projects r ON r.id=c.repository_id
-                 WHERE r.workspace_id=? AND c.cached=0 AND c.created_at>=?", params![p.workspace,start])?;
-            let unknown = one(db,
-                "SELECT count(*) AS count FROM am_call_reservations c JOIN am_jobs j ON j.id=c.job_id
-                 JOIN repo_projects r ON r.id=j.repository_id WHERE r.workspace_id=?
-                 AND c.usage_reported=0 AND c.state!='released' AND c.created_at>=?", params![p.workspace,start])?;
             let mut usage = json!({
-                "period":period,"timezone":"UTC","requests":requests,"unrecorded_requests":held,"http_errors":errors,"daily":daily,
+                "period":period,"timezone":"UTC","requests":requests,"unrecorded_requests":held,"http_errors":errors,"daily":month_usage.daily,
                 "budget":budget,"plan_allowance":allowance,"effective_limit":effective,
                 "remaining":effective.map(|n| n.saturating_sub(requests)),
-                "model_usage":models,"unreported_reservations":unknown.map(|r|r["count"].clone()),
+                "model_usage":month_usage.models,"unreported_reservations":month_usage.unreported_reservations,
                 "scope":"Authenticated HTTP requests, including MCP tool calls. Failed requests consume the request budget. Sign-in, navigation, usage, billing, export, deletion and cancellation are exempt. Local CLI and background model calls are separate.",
                 "cost":null,"cost_note":"Provider charges are not estimated. Model budgets are enforced per workflow; missing usage is shown separately."
             });
-            // What Graphicle served this month (`metering`), beside the model
-            // tokens it spent, by credential and model. Counts, no cost.
             let mut served = crate::metering::summary(db, &p.workspace, &start, &day())?;
             served["unrecorded_tokens"] =
                 json!(crate::metering::unrecorded_in(self, &p.workspace));
@@ -390,71 +386,21 @@ impl Store {
     /// Count one request against the workspace's monthly budget, or refuse
     /// it when the budget is used up. Every HTTP request comes here, and it
     /// must not queue behind the store's write lock while a project is
-    /// indexed: on PostgreSQL it is a counter transaction
-    /// ([`Store::counter`], a row lock); on SQLite a counter write that waits
-    /// at most [`request_tally::COUNTER_WAIT`] for the write lock, else a
-    /// check with a read and a count this process holds
-    /// ([`crate::request_tally`]).
+    /// indexed ([`UsageMeter::admit_request`]).
     pub fn reserve_request(&self, workspace: &str, cap: &str) -> Result<(String, Option<u64>)> {
         if cap.len() > 512 {
             return Err(Error::denied());
         }
         let hash = graphicle_memory::text::sha256(cap.as_bytes());
-        if self.engine() == Engine::Postgres {
-            return self
-                .counter(|db| count_request(db, workspace, &hash))
-                .map(|(reserved, _)| reserved);
-        }
-        let written = request_tally::write(self, request_tally::COUNTER_WAIT, |db| {
-            count_request(db, workspace, &hash).map(|(reserved, owner)| (reserved, Some(owner)))
+        let allowance = self.read(|db| {
+            let p = crate::store::authorize_hash(db, workspace, &hash, "read")?;
+            crate::extension::installed().request_allowance(db, &p.workspace)
         })?;
-        match written {
-            Some(reserved) => Ok(reserved),
-            None => self.hold_request(workspace, &hash),
+        match self.pool.admit_request(workspace, allowance) {
+            Ok(admission) => Ok((admission.date, admission.remaining)),
+            Err(StoreError::Exhausted(_)) => Err(budget_reached()),
+            Err(error) => Err(error.into()),
         }
-    }
-    /// SQLite, while the store is busy: check the budget with a read (the
-    /// stored count, plus this process's held counts and the requests it
-    /// wrote since the read began) and hold this request's count. A budget
-    /// is never exceeded within one process.
-    fn hold_request(&self, workspace: &str, hash: &str) -> Result<(String, Option<u64>)> {
-        let held = request_tally::held(self);
-        let before = request_tally::lock(&held).written(workspace);
-        let date = day();
-        let start = format!("{}-01", &date[..7]);
-        let (owner, stored, limit) = self.read(|db| {
-            let p = crate::store::authorize_hash(db, workspace, hash, "read")?;
-            let stored: i64 = db.query_row(
-                "SELECT coalesce(sum(requests),0) FROM am_usage WHERE workspace_id=? AND day>=?",
-                params![p.workspace, start],
-                |r| r.get(0),
-            )?;
-            let limit = limits(db, &p.workspace)?.2;
-            Ok((p.workspace, stored.max(0) as u64, limit))
-        })?;
-        let mut held = request_tally::lock(&held);
-        // Requests this process wrote since the read began (counted
-        // twice when the read saw them: that only refuses early).
-        let since = if owner == workspace {
-            held.written(&owner).saturating_sub(before)
-        } else {
-            held.written(&owner)
-        };
-        let used = stored
-            .saturating_add(since)
-            .saturating_add(held.requests_since(&owner, &start));
-        if limit.is_some_and(|n| used >= n) {
-            return Err(budget_reached());
-        }
-        held.add(
-            &owner,
-            &date,
-            request_tally::Tally {
-                requests: 1,
-                ..Default::default()
-            },
-        );
-        Ok((date, limit.map(|n| n.saturating_sub(used + 1))))
     }
     fn finish_request(
         &self,
@@ -463,30 +409,14 @@ impl Store {
         failed: bool,
         elapsed: u64,
     ) -> Result<()> {
-        let update = |db: &crate::db::Connection| -> Result<()> {
-            db.execute("UPDATE am_usage SET errors=errors+?,elapsed_ms=elapsed_ms+? WHERE workspace_id=? AND day=?",
-                params![i64::from(failed),elapsed.min(i64::MAX as u64),workspace,date])?;
-            Ok(())
-        };
-        if self.engine() == Engine::Postgres {
-            return self.counter(|db| update(db));
-        }
-        let written = request_tally::write(self, request_tally::COUNTER_WAIT, |db| {
-            update(db).map(|()| ((), None))
-        })?;
-        if written.is_none() {
-            let held = request_tally::held(self);
-            request_tally::lock(&held).add(
-                workspace,
-                date,
-                request_tally::Tally {
-                    requests: 0,
-                    errors: u64::from(failed),
-                    elapsed_ms: elapsed,
-                },
-            );
-        }
-        Ok(())
+        Ok(self.pool.finish_request(
+            workspace,
+            date,
+            RequestOutcome {
+                failed,
+                elapsed_ms: elapsed,
+            },
+        )?)
     }
 }
 
@@ -499,49 +429,6 @@ fn budget_reached() -> Error {
         message: "Workspace request budget reached. The owner can review Usage; export, deletion and cancellation remain available.".into(),
         provider_failure: None,
     }
-}
-
-/// Count one request in the store, inside a counter write: today's row
-/// first, then the month's sum; a refused request rolls back.
-/// Also returns the workspace the request was counted in.
-fn count_request(
-    db: &crate::db::Connection,
-    workspace: &str,
-    hash: &str,
-) -> Result<((String, Option<u64>), String)> {
-    let p = crate::store::authorize_hash(db, workspace, hash, "read")?;
-    let date = day();
-    let start = format!("{}-01", &date[..7]);
-    // Today's row is counted first: its row lock orders the
-    // workspace's concurrent requests, so each one's sum includes
-    // every request before it. A refused request rolls back.
-    db.execute(
-        "INSERT INTO am_usage(workspace_id,day,requests) VALUES(?,?,1)
-        ON CONFLICT(workspace_id,day) DO UPDATE SET requests=am_usage.requests+1",
-        params![p.workspace, date],
-    )?;
-    let counted: i64 = db.query_row(
-        "SELECT coalesce(sum(requests),0) FROM am_usage WHERE workspace_id=? AND day>=?",
-        params![p.workspace, start],
-        |r| r.get(0),
-    )?;
-    let used = counted.saturating_sub(1).max(0) as u64;
-    let limit = limits(db, &p.workspace)?.2;
-    if limit.is_some_and(|n| used >= n) {
-        return Err(budget_reached());
-    }
-    // Daily counters retain 25 months; they never grow with individual requests.
-    let cutoff = (Utc::now() - chrono::Duration::days(760))
-        .format("%Y-%m-%d")
-        .to_string();
-    db.execute(
-        "DELETE FROM am_usage WHERE workspace_id=? AND day<?",
-        params![p.workspace, cutoff],
-    )?;
-    Ok((
-        (date, limit.map(|n| n.saturating_sub(used + 1))),
-        p.workspace,
-    ))
 }
 
 /// Commands that stay available when the request budget is used up: sign-in

@@ -25,18 +25,15 @@ local-inference = ["dep:ort"]
 [dependencies]
 graphicle-memory = { path = "../graphicle-memory" }
 graphicle = { path = "../graphicle-graph" }
+graphicle-store = { path = "../graphicle-store" }
+graphicle-store-sql = { path = "../graphicle-store-sql" }
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync", "fs", "io-util", "io-std"] }
-# The store (src/db.rs): a SQLite file by default; PostgreSQL when
+# The store (graphicle-store-sql): a SQLite file by default; PostgreSQL when
 # GRAPHICLE_DATABASE_URL is set, over TLS (rustls with ring, as reqwest
-# uses) for any server that is not on this machine.
+# uses) for any server that is not on this machine. rusqlite stays for the
+# SQLite-only tooling (import, scrub, backup) that names it directly.
 rusqlite = { version = "0.41", default-features = false, features = ["bundled", "backup", "cache", "fallible_uint"] }
-postgres = "0.19"
-r2d2 = "0.8"
-bytes = "1"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-rustls-native-certs = "0.8"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "gzip"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -90,3 +87,7 @@ debug = false
 
 [profile.dev]
 debug = "line-tables-only"
+
+[[bench]]
+name = "storage"
+harness = false

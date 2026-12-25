@@ -31,11 +31,8 @@
 //! list a project's flagged mentions), recall ([`annotate`]: one `Note:`
 //! line on an excerpt that holds a flagged mention) and `graphicle wiki
 //! check`.
-use crate::db::{Connection, params};
-use crate::{
-    Result,
-    store::{rows, s},
-};
+use crate::{Result, store::s};
+use graphicle_store::doc_links::{BaselineChanges, BaselineRow};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -45,16 +42,6 @@ pub const CHANGED: &str = "changed";
 pub const MISSING: &str = "missing";
 /// Names one excerpt's note lists; the rest are counted.
 const NOTE_NAMES: usize = 3;
-
-/// The baselines (additive), one per passage and mention, with the project
-/// of the document.
-pub const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS gf_doc_mention_baselines (
-    repository_id TEXT NOT NULL REFERENCES repo_projects(id) ON DELETE CASCADE,
-    document_id TEXT NOT NULL, passage TEXT NOT NULL, mention TEXT NOT NULL,
-    target TEXT NOT NULL, recorded_at TEXT NOT NULL,
-    PRIMARY KEY(repository_id,document_id,passage,mention));
-";
 
 /// The passages of `content`: maximal runs of non-blank lines, as byte
 /// ranges without their last line break.
@@ -126,32 +113,21 @@ pub struct Baselines {
 }
 
 impl Baselines {
-    /// The baselines of `document` of `project`.
-    pub fn load(db: &Connection, project: &str, document: &str) -> Result<Self> {
+    /// The baselines stored for one document.
+    pub fn from_rows(rows: &[BaselineRow]) -> Self {
         let mut stored = HashMap::new();
-        for row in rows(
-            db,
-            "SELECT passage,mention,target,recorded_at FROM gf_doc_mention_baselines \
-             WHERE repository_id=? AND document_id=?",
-            params![project, document],
-        )? {
-            let mut target: Value = serde_json::from_str(s(&row, "target")).unwrap_or(Value::Null);
+        for row in rows {
+            let mut target: Value = serde_json::from_str(&row.target).unwrap_or(Value::Null);
             if !target.is_object() {
                 continue;
             }
-            target["recorded_at"] = row["recorded_at"].clone();
-            stored.insert(
-                (
-                    s(&row, "passage").to_string(),
-                    s(&row, "mention").to_string(),
-                ),
-                target,
-            );
+            target["recorded_at"] = json!(row.recorded_at);
+            stored.insert((row.passage.clone(), row.mention.clone()), target);
         }
-        Ok(Self {
+        Self {
             stored,
             ..Self::default()
-        })
+        }
     }
 
     /// How one row reads against its baseline: its flag (`changed` or
@@ -193,47 +169,35 @@ impl Baselines {
         }
     }
 
-    /// Write the new baselines and remove those of passages and mentions
-    /// the document no longer has.
-    pub fn save(self, db: &Connection, project: &str, document: &str) -> Result<()> {
-        let mut insert = db.prepare_cached(
-            "INSERT INTO gf_doc_mention_baselines(repository_id,document_id,passage,mention,target,recorded_at) \
-             VALUES(?,?,?,?,?,?) ON CONFLICT(repository_id,document_id,passage,mention) \
-             DO UPDATE SET target=excluded.target,recorded_at=excluded.recorded_at",
-        )?;
-        for key in &self.fresh {
-            let mut target = self.stored[key].clone();
-            let stamp = target
-                .as_object_mut()
-                .and_then(|fields| fields.remove("recorded_at"))
-                .and_then(|v| v.as_str().map(str::to_string))
-                .unwrap_or_else(crate::now);
-            insert.execute(params![
-                project,
-                document,
-                key.0,
-                key.1,
-                target.to_string(),
-                stamp
-            ])?;
-        }
-        let mut delete = db.prepare_cached(
-            "DELETE FROM gf_doc_mention_baselines WHERE repository_id=? AND document_id=? \
-             AND passage=? AND mention=?",
-        )?;
-        for key in self.stored.keys().filter(|key| !self.seen.contains(*key)) {
-            delete.execute(params![project, document, key.0, key.1])?;
-        }
-        Ok(())
+    /// The baselines to store and those of passages and mentions the document no
+    /// longer has, to remove.
+    pub fn finish(self) -> BaselineChanges {
+        let upserts = self
+            .fresh
+            .iter()
+            .map(|key| {
+                let mut target = self.stored[key].clone();
+                let recorded_at = target
+                    .as_object_mut()
+                    .and_then(|fields| fields.remove("recorded_at"))
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_else(crate::now);
+                BaselineRow {
+                    passage: key.0.clone(),
+                    mention: key.1.clone(),
+                    target: target.to_string(),
+                    recorded_at,
+                }
+            })
+            .collect();
+        let deletes = self
+            .stored
+            .keys()
+            .filter(|key| !self.seen.contains(*key))
+            .cloned()
+            .collect();
+        BaselineChanges { upserts, deletes }
     }
-}
-
-/// Remove the baselines of a document that is gone or no longer read.
-pub fn forget(db: &Connection, project: &str, document: &str) -> Result<usize> {
-    Ok(db.execute(
-        "DELETE FROM gf_doc_mention_baselines WHERE repository_id=? AND document_id=?",
-        params![project, document],
-    )?)
 }
 
 /// The flag of a stored link row as a reader sees it: `{state, since, was}`
@@ -296,9 +260,9 @@ pub fn note(flagged: &[Flagged]) -> Option<String> {
 /// gets one `age_marks` line, which the packet prints as a `Note:`. Returns
 /// the packet's `stale_mentions` report.
 pub fn annotate(links: &crate::doc_links::Lookup<'_>, hits: &mut [Value]) -> Result<Value> {
-    let mut marked = 0u64;
-    let mut mentions = 0u64;
-    for hit in hits.iter_mut() {
+    let mut windows = Vec::new();
+    let mut at = Vec::new();
+    for (index, hit) in hits.iter().enumerate() {
         let source = &hit["source"];
         let (Some(a), Some(b)) = (source["byte_start"].as_u64(), source["byte_end"].as_u64())
         else {
@@ -310,14 +274,19 @@ pub fn annotate(links: &crate::doc_links::Lookup<'_>, hits: &mut [Value]) -> Res
         ) {
             continue;
         }
-        let flagged =
-            links.stale_in(s(source, "id"), s(source, "sha256"), a as usize, b as usize)?;
+        windows.push((s(source, "id"), s(source, "sha256"), a as usize, b as usize));
+        at.push(index);
+    }
+    let found = links.stale_in(&windows)?;
+    let mut marked = 0u64;
+    let mut mentions = 0u64;
+    for (index, flagged) in at.into_iter().zip(found) {
         let Some(line) = note(&flagged) else {
             continue;
         };
         mentions += flagged.len() as u64;
         marked += 1;
-        let marks = &mut hit["source"]["age_marks"];
+        let marks = &mut hits[index]["source"]["age_marks"];
         if !marks.is_array() {
             *marks = json!([]);
         }

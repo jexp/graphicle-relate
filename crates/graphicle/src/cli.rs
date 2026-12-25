@@ -1011,8 +1011,8 @@ pub fn main_with(extensions: Extensions) -> i32 {
             // up its client.
             crate::metering::flush_all(std::time::Duration::from_secs(1));
             // Request counts a server held while its SQLite store was busy
-            // (`crate::request_tally`); only a server holds any.
-            crate::request_tally::flush_all(std::time::Duration::from_secs(5));
+            // (`UsageMeter::admit_request`); only a server holds any.
+            graphicle_store_sql::flush_all_requests(std::time::Duration::from_secs(5));
             crate::local_inference::exit_if_loaded(code);
             if code != 0 {
                 std::process::exit(code);
@@ -1091,11 +1091,10 @@ pub(crate) fn long_context_target(
     fresh.tell();
     let folder = match resolved.folder.clone() {
         Some(folder) => Some(folder),
-        None => {
-            store.authorized_read(&session.workspace, &session.capability, "read", |db, _| {
-                crate::folders::current_folder(db, &project)
-            })?
-        }
+        None => store.read_as(
+            &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+            |db, _| crate::folders::current_folder(db, &project),
+        )?,
     };
     Ok((session, project, folder))
 }

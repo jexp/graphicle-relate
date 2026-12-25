@@ -47,9 +47,10 @@ use crate::{
     Error, Result, code_graph_arm, digest, evidence, graph_projection,
     graph_projection::CrossDirection,
     integer, memory, native, query,
-    store::{Principal, Store, repo, rows, s},
+    store::{Principal, Store, repo, s},
 };
 use graphicle::graph::Graph;
+use graphicle_store::project::ProjectDirectory;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -110,12 +111,8 @@ pub fn projects(
         chosen.push(row);
     }
     let mut left_out = 0usize;
-    for row in rows(
-        db,
-        "SELECT id FROM repo_projects WHERE workspace_id=? ORDER BY created_at,id",
-        [&p.workspace],
-    )? {
-        let id = s(&row, "id");
+    for id in db.project_ids(&p.workspace)? {
+        let id = id.as_str();
         if seen.contains(id) || scratch.contains(id) || !graph_projection::repo_readable(db, p, id)?
         {
             continue;

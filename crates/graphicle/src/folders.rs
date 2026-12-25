@@ -23,11 +23,12 @@
 //! `graphicle pr` keeps its commit trees in a PR scratch project linked to
 //! the folder's project ([`Store::pr_scratch_for`]), so the folder's project
 //! keeps its heads and its episodes.
-use crate::db::{Connection, params};
+use crate::db::Connection;
 use crate::graph_projection::{PR_SCRATCH, repo_readable};
 use crate::platform::CanonicalExt;
-use crate::store::{Principal, Store, one, repo, s};
+use crate::store::{Principal, Store, repo, s};
 use crate::{Error, Result, digest, id, now};
+use graphicle_store::project::{FolderVia, ProjectDirectory};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -94,37 +95,21 @@ fn at_folder(
     folder: &Path,
     synced: bool,
 ) -> Result<Option<(Found, bool)>> {
-    let key = folder_key(folder);
-    let filter = if synced { " AND r.snapshot<>''" } else { "" };
-    for (sql, via) in [
-        (
-            format!(
-                "SELECT r.id FROM repo_folders f JOIN repo_projects r ON r.id=f.repository_id \
-                 WHERE f.workspace_id=?1 AND f.folder_key=?2{filter}"
-            ),
-            "alias",
-        ),
-        (
-            format!(
-                "SELECT r.id FROM repo_projects r WHERE r.workspace_id=?1 AND r.project_key=?2{filter}"
-            ),
-            "key",
-        ),
-    ] {
-        if let Some(row) = one(db, &sql, params![p.workspace, key])? {
-            let id = s(&row, "id").to_string();
-            let readable = repo_readable(db, p, &id)?;
-            return Ok(Some((
-                Found {
-                    id,
-                    folder: folder.to_path_buf(),
-                    via,
-                },
-                readable,
-            )));
-        }
-    }
-    Ok(None)
+    let Some(found) = db.project_at_folder(&p.workspace, &folder_key(folder), synced)? else {
+        return Ok(None);
+    };
+    let readable = repo_readable(db, p, &found.project)?;
+    Ok(Some((
+        Found {
+            id: found.project,
+            folder: folder.to_path_buf(),
+            via: match found.via {
+                FolderVia::Alias => "alias",
+                FolderVia::Key => "key",
+            },
+        },
+        readable,
+    )))
 }
 
 /// The nearest registered ancestor of `path` (itself included) whose project
@@ -160,11 +145,12 @@ pub fn project_for_path(db: &Connection, p: &Principal, path: &Path) -> Result<O
 /// it in the transaction that completes a sync, so a failed sync moves
 /// nothing.
 pub fn record(db: &Connection, workspace: &str, repository: &str, folder: &Path) -> Result<()> {
-    let stamp = now();
-    db.execute(
-        "INSERT INTO repo_folders(workspace_id,folder_key,repository_id,path,created_at,updated_at) VALUES(?,?,?,?,?,?) \
-         ON CONFLICT(workspace_id,folder_key) DO UPDATE SET repository_id=excluded.repository_id,path=excluded.path,updated_at=excluded.updated_at",
-        params![workspace, folder_key(folder), repository, folder.to_string_lossy(), stamp, stamp],
+    db.record_folder(
+        workspace,
+        repository,
+        &folder_key(folder),
+        &folder.to_string_lossy(),
+        &now(),
     )?;
     Ok(())
 }
@@ -175,12 +161,10 @@ pub fn record(db: &Connection, workspace: &str, repository: &str, folder: &Path)
 /// replaced) still resolve to the project, but only this one describes its
 /// current paths.
 pub fn current_folder(db: &Connection, repository: &str) -> Result<Option<PathBuf>> {
-    Ok(one(
-        db,
-        "SELECT path FROM repo_folders WHERE repository_id=? AND path IS NOT NULL ORDER BY updated_at DESC,path LIMIT 1",
-        [repository],
-    )?
-    .map(|row| PathBuf::from(s(&row, "path"))))
+    Ok(db
+        .current_folders(&[repository.to_string()])?
+        .remove(repository)
+        .map(PathBuf::from))
 }
 
 /// The project a `--project` value names, in this order: a project id, a
@@ -240,23 +224,25 @@ pub fn requested(
 fn known_projects(db: &Connection, p: &Principal) -> Result<String> {
     const SHOWN: usize = 5;
     let mut readable = Vec::new();
-    for row in crate::store::rows(
-        db,
-        "SELECT id,name FROM repo_projects WHERE workspace_id=? ORDER BY name,id",
-        [p.workspace.as_str()],
-    )? {
-        let id = s(&row, "id");
-        if repo_readable(db, p, id)? {
-            readable.push((id.to_string(), s(&row, "name").to_string()));
+    for project in db.projects(&p.workspace)? {
+        if repo_readable(db, p, &project.id)? {
+            readable.push((project.id, project.name));
         }
     }
     if readable.is_empty() {
         return Ok(String::new());
     }
     let mut lines = Vec::new();
+    let shown: Vec<String> = readable
+        .iter()
+        .take(SHOWN)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let folders = db.current_folders(&shown)?;
     for (id, name) in readable.iter().take(SHOWN) {
-        let folder = current_folder(db, id)?
-            .map(|folder| format!(", synced from {}", folder.display()))
+        let folder = folders
+            .get(id)
+            .map(|folder| format!(", synced from {}", Path::new(folder).display()))
             .unwrap_or_default();
         lines.push(format!("  {id} ({name}{folder})"));
     }
@@ -272,16 +258,10 @@ fn known_projects(db: &Connection, p: &Principal) -> Result<String> {
 /// The project a project id, a project key or a recorded folder key names,
 /// checked readable by `p`; `None` when none does.
 fn by_name(db: &Connection, p: &Principal, value: &str) -> Result<Option<String>> {
-    for sql in [
-        "SELECT id FROM repo_projects WHERE workspace_id=? AND id=?",
-        "SELECT id FROM repo_projects WHERE workspace_id=? AND project_key=?",
-        "SELECT repository_id AS id FROM repo_folders WHERE workspace_id=? AND folder_key=?",
-    ] {
-        if let Some(row) = one(db, sql, params![p.workspace, value])? {
-            return Ok(Some(s(&repo(db, p, s(&row, "id"))?, "id").to_string()));
-        }
+    match db.project_named(&p.workspace, value)? {
+        Some(id) => Ok(Some(s(&repo(db, p, &id)?, "id").to_string())),
+        None => Ok(None),
     }
-    Ok(None)
 }
 
 /// The project an MCP tool's `repo` argument names: a
@@ -315,24 +295,12 @@ pub struct Resolved {
 /// The id of the PR scratch project's folder project, when `repository` is
 /// a PR scratch project `graphicle pr` linked to one.
 pub fn scratch_of(db: &Connection, repository: &str) -> Result<Option<String>> {
-    Ok(one(
-        db,
-        "SELECT project_id FROM repo_pr_scratch WHERE repository_id=?",
-        [repository],
-    )?
-    .map(|row| s(&row, "project_id").to_string()))
+    Ok(db.scratch_of(repository)?)
 }
 
 /// The PR scratch projects `graphicle pr` linked to `project`.
 pub fn scratch_projects(db: &Connection, project: &str) -> Result<Vec<String>> {
-    Ok(crate::store::rows(
-        db,
-        "SELECT repository_id FROM repo_pr_scratch WHERE project_id=? ORDER BY repository_id",
-        [project],
-    )?
-    .iter()
-    .map(|row| s(row, "repository_id").to_string())
-    .collect())
+    Ok(db.scratch_projects(project)?)
 }
 
 impl Store {
@@ -363,42 +331,42 @@ impl Store {
         cwd: Option<&Path>,
         fallback: Option<&str>,
     ) -> Result<Option<Resolved>> {
-        self.authorized_read(workspace, token, "read", |db, p| {
-            let name = |id: &str| -> Result<String> {
-                Ok(one(db, "SELECT name FROM repo_projects WHERE id=?", [id])?
-                    .map(|row| s(&row, "name").to_string())
-                    .unwrap_or_default())
-            };
-            if let Some(value) = requested {
-                let id = self::requested(db, p, value, cwd, false)?;
-                return Ok(Some(Resolved {
-                    name: name(&id)?,
-                    id,
-                    source: "requested",
-                    folder: None,
-                }));
-            }
-            if let Some(cwd) = cwd
-                && let Some(found) = lookup(db, p, cwd)?.readable()?
-            {
-                return Ok(Some(Resolved {
-                    name: name(&found.id)?,
-                    id: found.id,
-                    source: "folder",
-                    folder: Some(found.folder),
-                }));
-            }
-            fallback
-                .map(|id| {
-                    Ok(Resolved {
-                        name: name(id)?,
-                        id: id.to_string(),
-                        source: "saved_default",
+        self.read_as(
+            &crate::store::read_scope(workspace, token, "read"),
+            |db, p| {
+                let name =
+                    |id: &str| -> Result<String> { Ok(db.project_name(id)?.unwrap_or_default()) };
+                if let Some(value) = requested {
+                    let id = self::requested(db, p, value, cwd, false)?;
+                    return Ok(Some(Resolved {
+                        name: name(&id)?,
+                        id,
+                        source: "requested",
                         folder: None,
+                    }));
+                }
+                if let Some(cwd) = cwd
+                    && let Some(found) = lookup(db, p, cwd)?.readable()?
+                {
+                    return Ok(Some(Resolved {
+                        name: name(&found.id)?,
+                        id: found.id,
+                        source: "folder",
+                        folder: Some(found.folder),
+                    }));
+                }
+                fallback
+                    .map(|id| {
+                        Ok(Resolved {
+                            name: name(id)?,
+                            id: id.to_string(),
+                            source: "saved_default",
+                            folder: None,
+                        })
                     })
-                })
-                .transpose()
-        })
+                    .transpose()
+            },
+        )
     }
 
     /// The nearest registered folder of `path` and its project, when the
@@ -409,14 +377,18 @@ impl Store {
         token: &str,
         path: &Path,
     ) -> Result<Option<Found>> {
-        self.authorized_read(workspace, token, "read", |db, p| {
-            project_for_path(db, p, path)
-        })
+        self.read_as(
+            &crate::store::read_scope(workspace, token, "read"),
+            |db, p| project_for_path(db, p, path),
+        )
     }
 
     /// [`lookup`] for `path`.
     pub fn lookup_folder(&self, workspace: &str, token: &str, path: &Path) -> Result<Lookup> {
-        self.authorized_read(workspace, token, "read", |db, p| lookup(db, p, path))
+        self.read_as(
+            &crate::store::read_scope(workspace, token, "read"),
+            |db, p| lookup(db, p, path),
+        )
     }
 
     /// The project a local sync of `folder` (canonical) goes into, and
@@ -436,7 +408,7 @@ impl Store {
         cwd: Option<&Path>,
         name: &str,
     ) -> Result<(String, bool)> {
-        self.authorized(workspace, token, "collect", |db, p| {
+        self.write_as(&crate::store::read_scope(workspace, token, "collect"), |db, p| {
             let (project, created) = match requested {
                 Some(value) => (self::requested(db, p, value, cwd, true)?, false),
                 None => match at_folder(db, p, folder, false)? {
@@ -444,11 +416,7 @@ impl Store {
                     Some((found, false)) => return Err(unreadable(&found.folder)),
                     None => {
                         let identifier = id();
-                        let stamp = now();
-                        db.execute(
-                            "INSERT INTO repo_projects(id,workspace_id,project_key,name,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-                            params![identifier, workspace, folder_key(folder), name, stamp, stamp],
-                        )?;
+                        db.create_project(&identifier, workspace, &folder_key(folder), name, &now())?;
                         (identifier, true)
                     }
                 },
@@ -471,50 +439,41 @@ impl Store {
     /// under a `git:` key, or a linked one) is its own scratch project.
     /// Returns `{id, project, created}`.
     pub fn pr_scratch_for(&self, workspace: &str, token: &str, project: &str) -> Result<Value> {
-        self.authorized(workspace, token, "collect", |db, p| {
-            let folder_project = repo(db, p, project)?;
-            let project = s(&folder_project, "id");
-            if is_pr_scratch(db, project)? {
-                return Ok(json!({"id":project,"project":scratch_of(db, project)?,"created":false}));
-            }
-            let key = format!("pr:{}", digest(&json!(project)));
-            let (identifier, created) = match one(
-                db,
-                "SELECT id FROM repo_projects WHERE workspace_id=? AND project_key=?",
-                params![workspace, key],
-            )? {
-                Some(row) => (s(&repo(db, p, s(&row, "id"))?, "id").to_string(), false),
-                None => {
-                    let identifier = id();
-                    let stamp = now();
-                    db.execute(
-                        "INSERT INTO repo_projects(id,workspace_id,project_key,name,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-                        params![identifier, workspace, key, s(&folder_project, "name"), stamp, stamp],
-                    )?;
-                    (identifier, true)
+        self.write_as(
+            &crate::store::read_scope(workspace, token, "collect"),
+            |db, p| {
+                let folder_project = repo(db, p, project)?;
+                let project = s(&folder_project, "id");
+                if is_pr_scratch(db, project)? {
+                    return Ok(
+                        json!({"id":project,"project":scratch_of(db, project)?,"created":false}),
+                    );
                 }
-            };
-            db.execute(
-                "INSERT INTO repo_project_roles(repository_id,role,created_at) VALUES(?,?,?) ON CONFLICT DO NOTHING",
-                params![identifier, PR_SCRATCH, now()],
-            )?;
-            db.execute(
-                "INSERT INTO repo_pr_scratch(repository_id,project_id,created_at) VALUES(?,?,?) ON CONFLICT DO NOTHING",
-                params![identifier, project, now()],
-            )?;
-            Ok(json!({"id":identifier,"project":project,"created":created}))
-        })
+                let key = format!("pr:{}", digest(&json!(project)));
+                let (identifier, created) = match db.project_by_key(workspace, &key)? {
+                    Some(existing) => (s(&repo(db, p, &existing)?, "id").to_string(), false),
+                    None => {
+                        let identifier = id();
+                        db.create_project(
+                            &identifier,
+                            workspace,
+                            &key,
+                            s(&folder_project, "name"),
+                            &now(),
+                        )?;
+                        (identifier, true)
+                    }
+                };
+                db.link_scratch(&identifier, project, PR_SCRATCH, &now())?;
+                Ok(json!({"id":identifier,"project":project,"created":created}))
+            },
+        )
     }
 }
 
 /// Whether `repository` carries the `pr_scratch` role.
 pub fn is_pr_scratch(db: &Connection, repository: &str) -> Result<bool> {
-    Ok(one(
-        db,
-        "SELECT 1 AS present FROM repo_project_roles WHERE repository_id=? AND role=?",
-        params![repository, PR_SCRATCH],
-    )?
-    .is_some())
+    Ok(db.has_role(repository, PR_SCRATCH)?)
 }
 
 #[cfg(all(test, windows))]

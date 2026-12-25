@@ -5112,7 +5112,7 @@ impl Store {
         let pinned = pinned(args)?;
         let counter = Counter::open(options.tokenizer.as_deref(), options.bytes_per_token)?;
         self.refresh_query_file(workspace, token, crate::string(args, "repository_id", 100)?)?;
-        let mut pack = self.authorized_read(workspace, token, "read", |db, p| {
+        let mut pack = self.read_as(&crate::store::read_scope(workspace, token, "read"), |db, p| {
             let id = crate::string(args, "repository_id", 100)?;
             let repository = repo(db, p, id)?;
             let ranked = if options.question.is_empty() {
@@ -5162,22 +5162,28 @@ impl Store {
     /// another build), so that this and later packs read it instead of the
     /// whole saved graph. Says so on standard error.
     fn refresh_query_file(&self, workspace: &str, token: &str, id: &str) -> Result<()> {
-        let state = self.authorized_read(workspace, token, "read", |db, p| {
-            let repository = repo(db, p, id)?;
-            let episode = crate::graph_projection::current_episode(db, s(&repository, "id"))?;
-            Ok(crate::query_graph::query_file_state(
-                db,
-                s(&repository, "id"),
-                &episode,
-            ))
-        })?;
+        let state = self.read_as(
+            &crate::store::read_scope(workspace, token, "read"),
+            |db, p| {
+                let repository = repo(db, p, id)?;
+                let episode = crate::graph_projection::current_episode(db, s(&repository, "id"))?;
+                Ok(crate::query_graph::query_file_state(
+                    db,
+                    s(&repository, "id"),
+                    &episode,
+                ))
+            },
+        )?;
         if state["state"] != "missing" {
             return Ok(());
         }
-        let saved = self.authorized_read(workspace, token, "read", |db, p| {
-            let repository = repo(db, p, id)?;
-            crate::query_graph::ensure(db, s(&repository, "id"), true)
-        })?;
+        let saved = self.read_as(
+            &crate::store::read_scope(workspace, token, "read"),
+            |db, p| {
+                let repository = repo(db, p, id)?;
+                crate::query_graph::ensure(db, s(&repository, "id"), true)
+            },
+        )?;
         if saved["status"] == "written" && saved["query_file"] == "written" {
             eprintln!(
                 "graphicle: wrote the project's query file for this build ({} s); later packs read it",

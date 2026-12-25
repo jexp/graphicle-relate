@@ -3,80 +3,16 @@
 //! Producers of derived data (chunks, embeddings, graph nodes, summaries, cached
 //! answers) record what they were derived from with [`record_dependency`].  When a
 //! source changes, [`invalidate_source`] walks the dependency graph transitively and
-//! marks every dependent stale in `gf_stale`.  Readers report the workspace-wide
+//! marks every dependent stale.  Readers report the workspace-wide
 //! [`Freshness`] so callers can see when an answer may rest on outdated artifacts.
-use crate::db::{Connection, OptionalExtension, params};
-use crate::{Result, now};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-
-/// Artifact kinds used as `kind` in `gf_dependencies` and `gf_stale`.
-pub const FILE: &str = "file";
-pub const CHUNK: &str = "chunk";
-pub const EMBEDDING: &str = "embedding";
-pub const GRAPH_NODE: &str = "graph_node";
-pub const GRAPH_EDGE: &str = "graph_edge";
-pub const COMMUNITY: &str = "community";
-pub const SUMMARY: &str = "summary";
-pub const REPORT: &str = "report";
-pub const DOCUMENT: &str = "document";
-pub const MEMORY: &str = "memory";
-pub const ANSWER: &str = "answer";
-pub const PRINCIPAL: &str = "principal";
-pub const SOURCE: &str = "source";
-/// One anchored document chunk of the semantic overlay (`gf_anchor_edges`).
-pub const ANCHOR: &str = "anchor";
-/// A source whose last dependency walk stopped at [`WALK_LIMIT`]: some of its
-/// dependents may be outdated without a marker of their own. The marker's id
-/// is [`incomplete_id`] of the source; [`freshness`] counts it, and so does
-/// [`repository_freshness`] of every repository, as an outdated answer or
-/// memory is. The next walk from the same source that finishes clears it.
-pub const INCOMPLETE: &str = "invalidation_incomplete";
-
-/// The id of an [`INCOMPLETE`] marker: a file's own id (which carries its
-/// repository, so a project's purge removes it), else `<kind>:<id>`, so that
-/// walks from different kinds of source with the same id (a connector
-/// document and its permission source) keep separate markers.
-pub fn incomplete_id(kind: &str, id: &str) -> String {
-    if kind == FILE {
-        id.to_string()
-    } else {
-        format!("{kind}:{id}")
-    }
-}
-
-/// Upper bound on the number of artifacts marked in one transitive walk.
-const WALK_LIMIT: usize = 100_000;
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Freshness {
-    pub stale_count: u64,
-    pub by_kind: BTreeMap<String, u64>,
-    pub oldest_since: Option<String>,
-}
-
-impl Freshness {
-    pub fn is_fresh(&self) -> bool {
-        self.stale_count == 0
-    }
-}
-
-/// Build the composite identifier used for a repository-scoped file artifact.
-pub fn file_id(repository: &str, path: &str) -> String {
-    format!("{repository}:{path}")
-}
-/// Build the composite identifier used for a repository-scoped graph node.
-pub fn node_id(repository: &str, node: &str) -> String {
-    format!("{repository}:{node}")
-}
-/// Build the composite identifier of one anchored chunk ([`ANCHOR`]).
-pub fn anchor_id(repository: &str, chunk: &str) -> String {
-    format!("{repository}:{chunk}")
-}
-/// Build the composite identifier used for a repository-scoped chunk.
-pub fn chunk_id(repository: &str, path: &str, line: i64) -> String {
-    format!("{repository}:{path}:{line}")
-}
+use crate::Result;
+use crate::db::Connection;
+pub use graphicle_store::dependencies::{
+    ANCHOR, ANSWER, CHUNK, COMMUNITY, DOCUMENT, EMBEDDING, FILE, Freshness, GRAPH_EDGE, GRAPH_NODE,
+    INCOMPLETE, MEMORY, PRINCIPAL, REPORT, SOURCE, SUMMARY, anchor_id, chunk_id, file_id,
+    incomplete_id, node_id,
+};
+use graphicle_store::dependencies::{Artifact, DependencyGraph, GraphNodeDiff};
 
 /// Record that `dependent` was derived from `source`.  Idempotent.
 pub fn record_dependency(
@@ -85,23 +21,12 @@ pub fn record_dependency(
     dependent: (&str, &str),
     source: (&str, &str),
 ) -> Result<()> {
-    if dependent == source {
-        return Ok(());
-    }
-    db.execute(
-        "INSERT INTO gf_dependencies(workspace,dependent_kind,dependent_id,source_kind,source_id,recorded_at) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING",
-        params![workspace, dependent.0, dependent.1, source.0, source.1, now()],
-    )?;
-    Ok(())
+    Ok(db.record_dependencies(workspace, dependent, &[source])?)
 }
 
 /// Remove every dependency edge recorded for `dependent` (before re-recording).
 pub fn forget_dependent(db: &Connection, workspace: &str, dependent: (&str, &str)) -> Result<()> {
-    db.execute(
-        "DELETE FROM gf_dependencies WHERE workspace=? AND dependent_kind=? AND dependent_id=?",
-        params![workspace, dependent.0, dependent.1],
-    )?;
-    Ok(())
+    Ok(db.forget_dependent(workspace, dependent)?)
 }
 
 /// Mark a single artifact stale without walking dependents.
@@ -112,11 +37,7 @@ pub fn mark_stale(
     id: &str,
     reason: &str,
 ) -> Result<()> {
-    db.prepare_cached(
-        "INSERT INTO gf_stale(workspace,kind,id,reason,since) VALUES(?,?,?,?,?) ON CONFLICT(workspace,kind,id) DO UPDATE SET reason=excluded.reason",
-    )?
-    .execute(params![workspace, kind, id, reason, now()])?;
-    Ok(())
+    Ok(db.mark_stale(workspace, (kind, id), reason)?)
 }
 
 /// Mark every artifact that (transitively) depends on `source` as stale.
@@ -129,71 +50,16 @@ pub fn invalidate_source(
     source: (&str, &str),
     reason: &str,
 ) -> Result<Vec<(String, String)>> {
-    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-    seen.insert((source.0.to_string(), source.1.to_string()));
-    let mut queue: VecDeque<(String, String)> = VecDeque::new();
-    queue.push_back((source.0.to_string(), source.1.to_string()));
-    let mut marked = Vec::new();
-    let mut statement = db.prepare_cached(
-        "SELECT dependent_kind,dependent_id FROM gf_dependencies WHERE workspace=? AND source_kind=? AND source_id=?",
-    )?;
-    while let Some((kind, id)) = queue.pop_front() {
-        let dependents = statement
-            .query_map(params![workspace, kind, id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        for dependent in dependents {
-            if !seen.insert(dependent.clone()) {
-                continue;
-            }
-            if marked.len() >= WALK_LIMIT {
-                // The change itself goes on (a sync commit, a deleted
-                // document): failing it would stop every later sync of the
-                // project. The walk stops here, and the source says so.
-                mark_stale(
-                    db,
-                    workspace,
-                    INCOMPLETE,
-                    &incomplete_id(source.0, source.1),
-                    &format!(
-                        "{reason}: the dependency walk from {} stopped at the {WALK_LIMIT}-artifact limit",
-                        source.0
-                    ),
-                )?;
-                return Ok(marked);
-            }
-            mark_stale(db, workspace, &dependent.0, &dependent.1, reason)?;
-            marked.push(dependent.clone());
-            queue.push_back(dependent);
-        }
-    }
-    clear_stale(
-        db,
-        workspace,
-        INCOMPLETE,
-        &incomplete_id(source.0, source.1),
-    )?;
-    Ok(marked)
+    Ok(db.invalidate_sources(workspace, &[source], reason)?)
 }
 
 pub fn is_stale(db: &Connection, workspace: &str, kind: &str, id: &str) -> Result<bool> {
-    Ok(db
-        .query_row(
-            "SELECT 1 FROM gf_stale WHERE workspace=? AND kind=? AND id=?",
-            params![workspace, kind, id],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
+    Ok(db.is_stale(workspace, (kind, id))?)
 }
 
 /// Clear the stale marker for an artifact once it has been recomputed.
 pub fn clear_stale(db: &Connection, workspace: &str, kind: &str, id: &str) -> Result<bool> {
-    Ok(db.execute(
-        "DELETE FROM gf_stale WHERE workspace=? AND kind=? AND id=?",
-        params![workspace, kind, id],
-    )? > 0)
+    Ok(db.clear_stale(workspace, (kind, id))?)
 }
 
 /// Clear every stale marker of one kind whose id starts with `prefix`
@@ -204,35 +70,12 @@ pub fn clear_stale_prefix(
     kind: &str,
     prefix: &str,
 ) -> Result<usize> {
-    let pattern = format!("{}%", prefix.replace('%', "\\%").replace('_', "\\_"));
-    Ok(db.execute(
-        "DELETE FROM gf_stale WHERE workspace=? AND kind=? AND id LIKE ? ESCAPE '\\'",
-        params![workspace, kind, pattern],
-    )?)
+    Ok(db.clear_stale_prefix(workspace, kind, prefix)?)
 }
 
 /// Workspace-wide staleness summary.
 pub fn freshness(db: &Connection, workspace: &str) -> Result<Freshness> {
-    let mut statement = db
-        .prepare("SELECT kind,count(*),min(since) FROM gf_stale WHERE workspace=? GROUP BY kind")?;
-    let mut freshness = Freshness::default();
-    for row in statement.query_map([workspace], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })? {
-        let (kind, count, since) = row?;
-        let count = u64::try_from(count).unwrap_or(0);
-        freshness.stale_count += count;
-        freshness.by_kind.insert(kind, count);
-        match &freshness.oldest_since {
-            Some(oldest) if *oldest <= since => {}
-            _ => freshness.oldest_since = Some(since),
-        }
-    }
-    Ok(freshness)
+    Ok(db.freshness(workspace)?)
 }
 
 /// Freshness restricted to artifacts belonging to one repository (ids prefixed
@@ -245,7 +88,7 @@ pub fn repository_freshness(
     workspace: &str,
     repository: &str,
 ) -> Result<Freshness> {
-    repository_freshness_in(db, workspace, repository, None)
+    Ok(db.repository_freshness(workspace, repository, None)?)
 }
 
 /// [`repository_freshness`] scoped to `scope`'s memory namespace: shared
@@ -257,116 +100,7 @@ pub fn repository_freshness_scoped(
     repository: &str,
     scope: &crate::memory_scope::MemoryScope,
 ) -> Result<Freshness> {
-    repository_freshness_in(db, workspace, repository, scope.bind())
-}
-
-fn stale_artifact_visible(
-    db: &Connection,
-    workspace: &str,
-    repository: &str,
-    namespace: Option<&str>,
-    kind: &str,
-    id: &str,
-) -> Result<bool> {
-    let repo_prefix = format!("{repository}:");
-    let memory_prefix = format!("{repository}:memory:");
-    match kind {
-        MEMORY => Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM repo_memories WHERE id=?1 AND repository_id=?2 AND memory_namespace IS NOT DISTINCT FROM ?3)",
-            params![id, repository, namespace],
-            |r| r.get(0),
-        )?),
-        EMBEDDING => match id.strip_prefix(&memory_prefix) {
-            Some(memory_id) => Ok(db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM repo_memories WHERE id=?1 AND repository_id=?2 AND memory_namespace IS NOT DISTINCT FROM ?3)",
-                params![memory_id, repository, namespace],
-                |r| r.get(0),
-            )?),
-            None => Ok(true),
-        },
-        ANSWER => {
-            if let Some(request_hash) = id.strip_prefix(&repo_prefix) {
-                if db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM am_model_cache WHERE repository_id=?1 AND request_hash=?2 AND memory_namespace IS NOT DISTINCT FROM ?3)",
-                    params![repository, request_hash, namespace],
-                    |r| r.get(0),
-                )? {
-                    return Ok(true);
-                }
-            } else if id.contains(':') {
-                // Scoped to another repository in the same workspace.
-                return Ok(false);
-            }
-            if db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM gf_dependencies d JOIN credentials cr ON cr.capability_hash=d.source_id AND cr.workspace_id=d.workspace WHERE d.workspace=?1 AND d.dependent_kind='answer' AND d.dependent_id=?2 AND d.source_kind='principal' AND cr.memory_namespace IS NOT DISTINCT FROM ?3)",
-                params![workspace, id, namespace],
-                |r| r.get(0),
-            )? {
-                return Ok(true);
-            }
-            if namespace.is_none() {
-                return Ok(db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM gf_dependencies d JOIN workspaces w ON w.capability_hash=d.source_id AND w.id=d.workspace WHERE d.workspace=?1 AND d.dependent_kind='answer' AND d.dependent_id=?2 AND d.source_kind='principal')",
-                    params![workspace, id],
-                    |r| r.get(0),
-                )?);
-            }
-            Ok(false)
-        }
-        PRINCIPAL => {
-            if db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM credentials WHERE workspace_id=?1 AND capability_hash=?2 AND memory_namespace IS NOT DISTINCT FROM ?3)",
-                params![workspace, id, namespace],
-                |r| r.get(0),
-            )? {
-                return Ok(true);
-            }
-            if namespace.is_none() {
-                return Ok(db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM workspaces WHERE id=?1 AND capability_hash=?2)",
-                    params![workspace, id],
-                    |r| r.get(0),
-                )?);
-            }
-            Ok(false)
-        }
-        _ => Ok(true),
-    }
-}
-
-fn repository_freshness_in(
-    db: &Connection,
-    workspace: &str,
-    repository: &str,
-    namespace: Option<&str>,
-) -> Result<Freshness> {
-    let pattern = format!("{}:%", repository.replace('%', "\\%").replace('_', "\\_"));
-    let candidates: Vec<(String, String, String)> = {
-        let mut statement = db.prepare(
-            "SELECT kind,id,since FROM gf_stale WHERE workspace=? AND (id LIKE ? ESCAPE '\\' OR kind IN ('answer','memory','principal','invalidation_incomplete'))",
-        )?;
-        let mapped = statement.query_map(params![workspace, pattern], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        mapped.collect::<std::result::Result<_, _>>()?
-    };
-    let mut freshness = Freshness::default();
-    for (kind, id, since) in candidates {
-        if !stale_artifact_visible(db, workspace, repository, namespace, &kind, &id)? {
-            continue;
-        }
-        freshness.stale_count += 1;
-        *freshness.by_kind.entry(kind).or_default() += 1;
-        match &freshness.oldest_since {
-            Some(oldest) if *oldest <= since => {}
-            _ => freshness.oldest_since = Some(since),
-        }
-    }
-    Ok(freshness)
+    Ok(db.repository_freshness(workspace, repository, scope.bind())?)
 }
 
 /// Map an evidence document id (`file:<path>`, `connector:<id>:<doc>`, or a
@@ -380,14 +114,7 @@ pub fn origin_source(repository: &str, origin: &str) -> (&'static str, String) {
 
 /// Workspace that owns a repository; empty when the repository is unknown.
 pub fn workspace_of(db: &Connection, repository: &str) -> Result<String> {
-    Ok(db
-        .query_row(
-            "SELECT workspace_id FROM repo_projects WHERE id=?",
-            [repository],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-        .unwrap_or_default())
+    Ok(db.workspace_of(repository)?)
 }
 
 /// Connector document identifier as it appears in evidence documents.
@@ -405,23 +132,21 @@ pub fn record_memory(
     memory: &str,
     data: &serde_json::Value,
 ) -> Result<()> {
-    let dependent = (MEMORY, memory);
-    forget_dependent(db, workspace, dependent)?;
-    for path in data["dependencies"]
+    let files: Vec<String> = data["dependencies"]
         .as_object()
         .into_iter()
         .flatten()
-        .map(|(k, _)| k)
-    {
-        record_dependency(db, workspace, dependent, (FILE, &file_id(repository, path)))?;
-    }
-    for key in ["evidence_links", "native_sources"] {
-        for origin in data[key].as_object().into_iter().flatten().map(|(k, _)| k) {
-            let (kind, id) = origin_source(repository, origin);
-            record_dependency(db, workspace, dependent, (kind, &id))?;
-        }
-    }
-    clear_stale(db, workspace, MEMORY, memory)?;
+        .map(|(path, _)| file_id(repository, path))
+        .collect();
+    let mut sources: Vec<Artifact<'_>> = files.iter().map(|id| (FILE, id.as_str())).collect();
+    let origins: Vec<(&str, String)> = ["evidence_links", "native_sources"]
+        .into_iter()
+        .flat_map(|key| data[key].as_object().into_iter().flatten().map(|(k, _)| k))
+        .map(|origin| origin_source(repository, origin))
+        .collect();
+    sources.extend(origins.iter().map(|(kind, id)| (*kind, id.as_str())));
+    db.replace_dependencies(workspace, (MEMORY, memory), &sources)?;
+    db.clear_stale(workspace, (MEMORY, memory))?;
     Ok(())
 }
 
@@ -434,43 +159,22 @@ pub fn record_document_dependencies<'a>(
     dependent: (&str, &str),
     origins: impl IntoIterator<Item = &'a str>,
 ) -> Result<()> {
-    for origin in origins {
-        let (kind, id) = origin_source(repository, origin);
-        record_dependency(db, workspace, dependent, (kind, &id))?;
-    }
-    Ok(())
+    let origins: Vec<(&str, String)> = origins
+        .into_iter()
+        .map(|origin| origin_source(repository, origin))
+        .collect();
+    let sources: Vec<Artifact<'_>> = origins
+        .iter()
+        .map(|(kind, id)| (*kind, id.as_str()))
+        .collect();
+    Ok(db.record_dependencies(workspace, dependent, &sources)?)
 }
 
 /// Record `graph_node → file` dependencies for every live node of a freshly
 /// persisted episode and clear their stale markers: the projection is the
 /// recomputation. Nodes whose `relpath` attribute is empty are skipped.
 pub fn record_graph_episode(db: &Connection, workspace: &str, repository: &str) -> Result<usize> {
-    let mut statement = db.prepare(
-        "SELECT node_id,attributes FROM gf_nodes WHERE repository_id=? AND valid_to_episode IS NULL",
-    )?;
-    let nodes = statement
-        .query_map([repository], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    clear_stale_prefix(db, workspace, GRAPH_NODE, &format!("{repository}:"))?;
-    let mut recorded = 0;
-    for (node, attributes) in nodes {
-        let attributes: serde_json::Value = serde_json::from_str(&attributes).unwrap_or_default();
-        let Some(relpath) = attributes["relpath"].as_str().filter(|p| !p.is_empty()) else {
-            continue;
-        };
-        let dependent = node_id(repository, &node);
-        forget_dependent(db, workspace, (GRAPH_NODE, &dependent))?;
-        record_dependency(
-            db,
-            workspace,
-            (GRAPH_NODE, &dependent),
-            (FILE, &file_id(repository, relpath)),
-        )?;
-        recorded += 1;
-    }
-    Ok(recorded)
+    Ok(db.record_graph_episode(workspace, repository)?)
 }
 
 /// Incremental form of [`record_graph_episode`] for a persisted episode diff:
@@ -488,84 +192,14 @@ pub fn record_graph_nodes<'a>(
     closed: impl IntoIterator<Item = &'a str>,
     unchanged_live: bool,
 ) -> Result<usize> {
-    let prefix = format!("{repository}:");
-    if unchanged_live {
-        let mut upper = prefix.clone();
-        upper.pop();
-        upper.push(';');
-        let indexed: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM gf_dependencies WHERE workspace=? AND dependent_kind=? AND dependent_id>=? AND dependent_id<?)",
-            params![workspace, GRAPH_NODE, prefix, upper],
-            |r| r.get(0),
-        )?;
-        if !indexed {
-            return record_graph_episode(db, workspace, repository);
-        }
-    }
-    clear_stale_prefix(db, workspace, GRAPH_NODE, &prefix)?;
-    let stamp = now();
-    // Each closed or inserted node's rows are forgotten, then each inserted
-    // node's `file` row recorded (a node listed twice keeps its last), in
-    // multi-row statements: a projection touches every node of its files.
-    let mut forgotten: Vec<String> = closed
-        .into_iter()
-        .map(|node| node_id(repository, node))
-        .collect();
-    let mut sources: Vec<(String, Option<&str>)> = Vec::new();
-    let mut place = std::collections::HashMap::<String, usize>::new();
-    for (node, relpath) in inserted {
-        let dependent = node_id(repository, node);
-        forgotten.push(dependent.clone());
-        match place.get(&dependent) {
-            Some(&at) => sources[at].1 = relpath,
-            None => {
-                place.insert(dependent.clone(), sources.len());
-                sources.push((dependent, relpath));
-            }
-        }
-    }
-    if db.engine() == crate::db::Engine::Sqlite {
-        let mut forget = db.prepare_cached(
-            "DELETE FROM gf_dependencies WHERE workspace=? AND dependent_kind=? AND dependent_id=?",
-        )?;
-        for dependent in &forgotten {
-            forget.execute(params![workspace, GRAPH_NODE, dependent])?;
-        }
-    }
-    for chunk in forgotten
-        .chunks(crate::db::Batch::ROWS)
-        .filter(|_| db.engine() == crate::db::Engine::Postgres)
-    {
-        // One primary-key lookup per id, in one round trip
-        // (`graphicle_forget_dependents` in functions.sql).
-        db.query_row(
-            "SELECT graphicle_forget_dependents(?, ?, CAST(?::text AS text[]))",
-            params![workspace, GRAPH_NODE, crate::db::text_array(chunk)],
-            |r| r.get::<_, i64>(0),
-        )?;
-    }
-    let mut record = db.batch(
-        "INSERT INTO gf_dependencies(workspace,dependent_kind,dependent_id,source_kind,source_id,recorded_at) VALUES",
-        6,
-        " ON CONFLICT DO NOTHING",
-    );
-    let mut recorded = 0;
-    for (dependent, relpath) in &sources {
-        let Some(relpath) = relpath else {
-            continue;
-        };
-        record.push(params![
-            workspace,
-            GRAPH_NODE,
-            dependent,
-            FILE,
-            file_id(repository, relpath),
-            stamp
-        ])?;
-        recorded += 1;
-    }
-    record.flush()?;
-    Ok(recorded)
+    let inserted: Vec<_> = inserted.into_iter().collect();
+    let closed: Vec<_> = closed.into_iter().collect();
+    let diff = GraphNodeDiff {
+        inserted: &inserted,
+        closed: &closed,
+        unchanged_live,
+    };
+    Ok(db.record_graph_nodes(workspace, repository, diff)?)
 }
 
 /// Record `chunk → file` dependencies for the chunks of one committed file and
@@ -577,18 +211,7 @@ pub fn record_file_chunks(
     path: &str,
     sha256: &str,
 ) -> Result<usize> {
-    let mut statement =
-        db.prepare("SELECT line FROM repo_chunks WHERE repository_id=? AND path=? AND sha256=?")?;
-    let lines = statement
-        .query_map(params![repository, path, sha256], |r| r.get::<_, i64>(0))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let file = file_id(repository, path);
-    for line in &lines {
-        let chunk = chunk_id(repository, path, *line);
-        record_dependency(db, workspace, (CHUNK, &chunk), (FILE, &file))?;
-        clear_stale(db, workspace, CHUNK, &chunk)?;
-    }
-    Ok(lines.len())
+    Ok(db.record_file_chunks(workspace, repository, path, sha256)?)
 }
 
 /// Invalidate everything derived from a repository file that changed or was
@@ -625,13 +248,16 @@ pub fn permissions_changed(
     revoked_sources: &[String],
     reason: &str,
 ) -> Result<Vec<(String, String)>> {
-    let mut marked = match principal {
-        Some(principal) => invalidate_source(db, workspace, (PRINCIPAL, principal), reason)?,
-        None => Vec::new(),
-    };
-    for source in revoked_sources {
-        marked.extend(invalidate_source(db, workspace, (SOURCE, source), reason)?);
-    }
+    let sources: Vec<Artifact<'_>> = principal
+        .map(|principal| (PRINCIPAL, principal))
+        .into_iter()
+        .chain(
+            revoked_sources
+                .iter()
+                .map(|source| (SOURCE, source.as_str())),
+        )
+        .collect();
+    let mut marked = db.invalidate_sources(workspace, &sources, reason)?;
     marked.sort();
     marked.dedup();
     Ok(marked)
@@ -640,10 +266,12 @@ pub fn permissions_changed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use graphicle_store::dependencies::WALK_LIMIT;
 
     fn db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(graphicle_store_sql::schema::SCHEMA)
+            .unwrap();
         db
     }
 

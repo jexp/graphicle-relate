@@ -12,11 +12,16 @@
 //! unresolved calls 2 (current + previous). Override per call with
 //! `retention` arguments or process-wide with `GRAPHICLE_RETENTION_COVERAGE`,
 //! `GRAPHICLE_RETENTION_CROSS_EDGES`, `GRAPHICLE_RETENTION_UNRESOLVED`.
-use crate::db::{Connection, params};
+//!
+//! The SQL lives in `graphicle-store-sql`'s lifecycle module; this module
+//! holds the policies, the source-plan date logic and the API edge.
+use crate::db::Connection;
 use crate::{
     Error, Result,
-    store::{Store, one, repo, rows, s},
+    store::{Store, repo, s},
 };
+use graphicle_store::lifecycle::RetentionPolicy;
+use graphicle_store_sql::lifecycle as sql;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -42,6 +47,16 @@ impl Default for Retention {
             coverage_episodes: DEFAULT_COVERAGE_EPISODES,
             cross_edge_episodes: DEFAULT_CROSS_EDGE_EPISODES,
             unresolved_episodes: DEFAULT_UNRESOLVED_EPISODES,
+        }
+    }
+}
+
+impl From<&Retention> for RetentionPolicy {
+    fn from(retention: &Retention) -> Self {
+        Self {
+            coverage_episodes: retention.coverage_episodes,
+            cross_edge_episodes: retention.cross_edge_episodes,
+            unresolved_episodes: retention.unresolved_episodes,
         }
     }
 }
@@ -102,88 +117,6 @@ impl Retention {
     }
 }
 
-/// Episodes that fall outside the newest `keep` for `repository`, as an
-/// SQL fragment usable in `episode IN (...)`.
-const OLDER_THAN: &str = "SELECT episode FROM gf_episodes WHERE repository_id=?1 \
-     AND sequence <= (SELECT coalesce(max(sequence),0) FROM gf_episodes WHERE repository_id=?1) - ?2";
-
-/// Apply `retention` to one repository. Returns per-table deleted row counts.
-pub fn apply(db: &Connection, repository: &str, retention: &Retention) -> Result<Value> {
-    let coverage = db.execute(
-        &format!(
-            "DELETE FROM gf_test_coverage WHERE repository_id=?1 AND episode IN ({OLDER_THAN})"
-        ),
-        params![repository, retention.coverage_episodes as i64],
-    )?;
-    let uploads = db.execute(
-        &format!(
-            "DELETE FROM gf_coverage_uploads WHERE repository_id=?1 AND episode IN ({OLDER_THAN})"
-        ),
-        params![repository, retention.coverage_episodes as i64],
-    )?;
-    let inventories = db.execute(
-        &format!(
-            "DELETE FROM gf_coverage_inventory WHERE repository_id=?1 AND episode IN ({OLDER_THAN})"
-        ),
-        params![repository, retention.coverage_episodes as i64],
-    )?;
-    // Closed cross edges are history: drop those whose *own* side of the
-    // edge points at an episode this repository no longer keeps. Open edges
-    // describe the current link state and always stay.
-    let cross_edges = db.execute(
-        &format!(
-            "DELETE FROM gf_cross_edges WHERE valid_to_episode IS NOT NULL AND (\
-               (source_repository_id=?1 AND source_episode IN ({OLDER_THAN})) OR \
-               (target_repository_id=?1 AND target_episode IN ({OLDER_THAN})))"
-        ),
-        params![repository, retention.cross_edge_episodes as i64],
-    )?;
-    let cross_unresolved = db.execute(
-        &format!(
-            "DELETE FROM gf_cross_unresolved WHERE valid_to_episode IS NOT NULL \
-             AND source_repository_id=?1 AND source_episode IN ({OLDER_THAN})"
-        ),
-        params![repository, retention.cross_edge_episodes as i64],
-    )?;
-    let unresolved = db.execute(
-        &format!(
-            "DELETE FROM gf_unresolved_calls WHERE repository_id=?1 AND episode IN ({OLDER_THAN})"
-        ),
-        params![repository, retention.unresolved_episodes as i64],
-    )?;
-    Ok(json!({
-        "retention": retention,
-        "deleted": {
-            "coverage": coverage,
-            "coverage_uploads": uploads,
-            "coverage_inventory": inventories,
-            "cross_edges": cross_edges,
-            "cross_unresolved": cross_unresolved,
-            "unresolved_calls": unresolved,
-        }
-    }))
-}
-
-/// Rows [`apply`] would delete now, per table (all zero right after it ran).
-pub fn remaining(db: &Connection, repository: &str, retention: &Retention) -> Result<Value> {
-    let count = |sql: &str, keep: usize| -> Result<i64> {
-        Ok(db.query_row(sql, params![repository, keep as i64], |r| r.get(0))?)
-    };
-    Ok(json!({
-        "coverage": count(&format!("SELECT count(*) FROM gf_test_coverage WHERE repository_id=?1 AND episode IN ({OLDER_THAN})"), retention.coverage_episodes)?,
-        "coverage_uploads": count(&format!("SELECT count(*) FROM gf_coverage_uploads WHERE repository_id=?1 AND episode IN ({OLDER_THAN})"), retention.coverage_episodes)?,
-        "coverage_inventory": count(&format!("SELECT count(*) FROM gf_coverage_inventory WHERE repository_id=?1 AND episode IN ({OLDER_THAN})"), retention.coverage_episodes)?,
-        "cross_edges": count(&format!(
-            "SELECT count(*) FROM gf_cross_edges WHERE valid_to_episode IS NOT NULL AND (\
-               (source_repository_id=?1 AND source_episode IN ({OLDER_THAN})) OR \
-               (target_repository_id=?1 AND target_episode IN ({OLDER_THAN})))"), retention.cross_edge_episodes)?,
-        "cross_unresolved": count(&format!(
-            "SELECT count(*) FROM gf_cross_unresolved WHERE valid_to_episode IS NOT NULL \
-             AND source_repository_id=?1 AND source_episode IN ({OLDER_THAN})"), retention.cross_edge_episodes)?,
-        "unresolved_calls": count(&format!("SELECT count(*) FROM gf_unresolved_calls WHERE repository_id=?1 AND episode IN ({OLDER_THAN})"), retention.unresolved_episodes)?,
-    }))
-}
-
 // ------------------------------------------------------------ source retention
 
 /// Which timestamp dates a connector document for [`SourcePolicy`].
@@ -209,6 +142,20 @@ pub struct SourcePolicy {
     pub by: Dated,
     /// Keep documents a reviewed memory cites (default true).
     pub skip_cited_by_reviewed: bool,
+}
+
+impl From<&SourcePolicy> for graphicle_store::lifecycle::SourceRetentionPolicy {
+    fn from(policy: &SourcePolicy) -> Self {
+        Self {
+            connector_ids: policy.connector_ids.clone(),
+            max_age_days: policy.max_age_days,
+            by: match policy.by {
+                Dated::SourceTimestamp => graphicle_store::lifecycle::SourceDated::SourceTimestamp,
+                Dated::ObservedAt => graphicle_store::lifecycle::SourceDated::ObservedAt,
+            },
+            skip_cited_by_reviewed: policy.skip_cited_by_reviewed,
+        }
+    }
 }
 
 impl SourcePolicy {
@@ -294,33 +241,6 @@ fn document_date(metadata: &Value, by: Dated) -> Option<chrono::DateTime<chrono:
     })
 }
 
-/// The sources the project's reviewed memories cite, in shared memory and in
-/// every memory namespace. Retention forgets documents for the whole project
-/// (forgetting one removes the memories of every namespace that cite it), so
-/// `skip_cited_by_reviewed` keeps a document a namespace's reviewed memory
-/// cites as it keeps one shared memory cites, whoever runs the policy. Only
-/// admins plan retention ([`Store::retention_preview`], `retention.apply`),
-/// so the plan never tells another key what a namespace cites.
-fn cited_by_reviewed(
-    db: &Connection,
-    repository: &str,
-) -> Result<std::collections::BTreeSet<String>> {
-    let mut cited = std::collections::BTreeSet::new();
-    for memory in rows(
-        db,
-        "SELECT data FROM repo_memories WHERE repository_id=? AND state='reviewed'",
-        [repository],
-    )? {
-        let data: Value = serde_json::from_str(s(&memory, "data")).unwrap_or(Value::Null);
-        for field in ["native_sources", "evidence_links"] {
-            if let Some(sources) = data[field].as_object() {
-                cited.extend(sources.keys().cloned());
-            }
-        }
-    }
-    Ok(cited)
-}
-
 /// Select the documents `policy` would forget at `now`.
 pub fn source_plan(
     db: &Connection,
@@ -331,7 +251,7 @@ pub fn source_plan(
     let identifier = s(repository, "id");
     let cutoff = now - chrono::Duration::days(i64::from(policy.max_age_days));
     let cited = if policy.skip_cited_by_reviewed {
-        cited_by_reviewed(db, identifier)?
+        sql::cited_by_reviewed(db, identifier).map_err(crate::deletion::failed)?
     } else {
         Default::default()
     };
@@ -341,18 +261,13 @@ pub fn source_plan(
     };
     let mut hashes: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
     for connector in &policy.connector_ids {
-        one(
-            db,
-            "SELECT id FROM am_connectors WHERE repository_id=? AND id=?",
-            params![identifier, connector],
-        )?
-        .ok_or_else(|| Error::bad(format!("Connector unavailable: {connector}")))?;
-        for doc in rows(
-            db,
-            "SELECT id,metadata FROM am_connector_docs WHERE connector_id=? ORDER BY id",
-            [connector],
-        )? {
-            let metadata: Value = serde_json::from_str(s(&doc, "metadata")).unwrap_or(Value::Null);
+        if !sql::connector_exists(db, identifier, connector).map_err(crate::deletion::failed)? {
+            return Err(Error::bad(format!("Connector unavailable: {connector}")));
+        }
+        for (id, metadata) in
+            sql::connector_documents(db, connector).map_err(crate::deletion::failed)?
+        {
+            let metadata: Value = serde_json::from_str(&metadata).unwrap_or(Value::Null);
             let Some(date) = document_date(&metadata, policy.by) else {
                 plan.skipped_undated += 1;
                 continue;
@@ -360,7 +275,6 @@ pub fn source_plan(
             if date >= cutoff {
                 continue;
             }
-            let id = s(&doc, "id").to_string();
             if cited.contains(&format!("connector:{connector}:{id}")) {
                 plan.skipped_cited += 1;
                 continue;
@@ -441,152 +355,21 @@ impl Store {
     }
 }
 
-/// Tables reported by [`stats`]: name → (SQL filter, text columns whose
-/// lengths approximate the row's content bytes).
-const TABLES: &[(&str, &str, &str, &[&str])] = &[
-    (
-        "nodes",
-        "gf_nodes",
-        "repository_id=?1",
-        &[
-            "node_id",
-            "attributes",
-            "valid_from_episode",
-            "valid_to_episode",
-        ],
-    ),
-    (
-        "edges",
-        "gf_edges",
-        "repository_id=?1",
-        &[
-            "source",
-            "target",
-            "relation",
-            "key",
-            "attributes",
-            "valid_from_episode",
-            "valid_to_episode",
-        ],
-    ),
-    (
-        "edge_sources",
-        "gf_edge_sources",
-        "repository_id=?1",
-        &["relpath", "source_location", "derivation"],
-    ),
-    (
-        "coverage",
-        "gf_test_coverage",
-        "repository_id=?1",
-        &["episode", "test_id", "test_node_id", "relpath"],
-    ),
-    (
-        "coverage_inventory",
-        "gf_coverage_inventory",
-        "repository_id=?1",
-        &["episode", "inventory"],
-    ),
-    (
-        "cross_edges",
-        "gf_cross_edges",
-        "source_repository_id=?1 OR target_repository_id=?1",
-        &[
-            "source_episode",
-            "source_node_id",
-            "source_stable_id",
-            "target_episode",
-            "target_node_id",
-            "target_stable_id",
-            "relation",
-            "module_path",
-            "symbol",
-        ],
-    ),
-    (
-        "unresolved_calls",
-        "gf_unresolved_calls",
-        "repository_id=?1",
-        &["episode", "caller", "callee", "call"],
-    ),
-];
-
 /// Per-repository size report: row counts and *content bytes* per table
 /// (the sum of the listed text columns' lengths plus a fixed 16 bytes per row —
 /// an approximation of what the rows carry, not SQLite page usage, which
 /// includes indexes and free space and is only available per database),
 /// episode count, and the latest `impact.report` wall-clock time.
 pub fn stats(db: &Connection, repository: &str) -> Result<Value> {
-    let mut tables = serde_json::Map::new();
-    let mut total_bytes = 0i64;
-    for (name, table, filter, columns) in TABLES {
-        let lengths = columns
-            .iter()
-            .map(|c| format!("coalesce(length({c}),0)"))
-            .collect::<Vec<_>>()
-            .join("+");
-        let row = one(
-            db,
-            &format!("SELECT count(*) AS rows_, coalesce(sum({lengths}),0)+count(*)*16 AS bytes FROM {table} WHERE {filter}"),
-            [repository],
-        )?
-        .unwrap_or_else(|| json!({"rows_": 0, "bytes": 0}));
-        let bytes = row["bytes"].as_i64().unwrap_or(0);
-        total_bytes += bytes;
-        tables.insert(
-            name.to_string(),
-            json!({"rows": row["rows_"].as_i64().unwrap_or(0), "content_bytes": bytes}),
-        );
+    let report = sql::stats(db, repository).map_err(crate::deletion::failed)?;
+    let mut out = json!({});
+    for (key, value) in report.as_object().into_iter().flatten() {
+        if key == "bytes_note" {
+            out["retention_defaults"] = json!(Retention::from_env());
+        }
+        out[key] = value.clone();
     }
-    let episodes = one(
-        db,
-        "SELECT count(*) AS n, coalesce(sum(length(attributes)),0) AS attribute_bytes FROM gf_episodes WHERE repository_id=?",
-        [repository],
-    )?
-    .unwrap_or_else(|| json!({"n": 0, "attribute_bytes": 0}));
-    let uploads = rows(
-        db,
-        "SELECT episode, source, granularity, tests, files, ranges, created_at FROM gf_coverage_uploads WHERE repository_id=? ORDER BY id DESC LIMIT 20",
-        [repository],
-    )?;
-    let last_report = one(
-        db,
-        "SELECT elapsed_ms, changed_files, base_episode, head_episode, created_at FROM gf_report_timings WHERE repository_id=? ORDER BY id DESC LIMIT 1",
-        [repository],
-    )?;
-    let report_count: i64 = db.query_row(
-        "SELECT count(*) FROM gf_report_timings WHERE repository_id=?",
-        [repository],
-        |r| r.get(0),
-    )?;
-    let database_bytes: i64 = db.query_row(
-        if db.engine() == crate::db::Engine::Sqlite {
-            "SELECT page_count*page_size FROM pragma_page_count(), pragma_page_size()"
-        } else {
-            "SELECT coalesce(sum(pg_total_relation_size(format('%I.%I', table_schema, table_name)::regclass)),0)::bigint FROM information_schema.tables WHERE table_schema=current_schema() AND table_type='BASE TABLE'"
-        },
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(json!({
-        "repository_id": repository,
-        "episodes": episodes["n"],
-        "episode_attribute_bytes": episodes["attribute_bytes"],
-        "tables": tables,
-        "content_bytes": total_bytes,
-        "database_bytes_all_repositories": database_bytes,
-        "coverage_uploads": uploads,
-        "impact_reports": report_count,
-        "last_impact_report": last_report.map(|r| json!({
-            "elapsed_ms": r["elapsed_ms"],
-            "changed_files": r["changed_files"],
-            "base_episode": r["base_episode"],
-            "head_episode": r["head_episode"],
-            "created_at": r["created_at"],
-        })),
-        "retention_defaults": Retention::from_env(),
-        "bytes_note": "content_bytes sums the text columns of the rows (+16 bytes/row); database_bytes_all_repositories is the SQLite file size, shared by every repository.",
-    }))
+    Ok(out)
 }
 
 impl Store {

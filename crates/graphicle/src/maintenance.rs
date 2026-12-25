@@ -1,31 +1,19 @@
 //! Source removal and local backups share the same persistence boundary.
 //! Forgetting (connector.delete, source.forget) is implemented and verified in
-//! [`crate::deletion`].
-use crate::db::{Connection, params};
+//! [`crate::deletion`]; its SQL, and the SQL of every operation here, lives
+//! in `graphicle-store-sql`'s lifecycle module, which runs the per-domain
+//! hooks of its order tables. This module is the orchestration edge: it
+//! validates, orders the hooks' composition with what only the runtime holds
+//! (the in-process feature cache, the graph cache folders, the extensions'
+//! backup scrub) and shapes the API's answers.
 use crate::deletion::{self, Scope};
-use crate::store::{self, Store, decode, one, repo, rows, s};
+use crate::store::{self, Store, repo, s};
 use crate::{Error, Result, integer, now, string};
+use graphicle_store::Effect;
+use graphicle_store::lifecycle::Lifecycle;
+use graphicle_store_sql::lifecycle as sql;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::Path};
-
-/// Rows of `sql` still present for each key (the repository binds first,
-/// then the key's columns), summed.
-fn still_present(
-    db: &Connection,
-    sql: &str,
-    repository: &str,
-    keys: impl Iterator<Item = Vec<String>>,
-) -> Result<i64> {
-    let mut total = 0;
-    for key in keys {
-        total += db.query_row(
-            sql,
-            crate::db::params_from_iter(std::iter::once(repository.to_string()).chain(key)),
-            |r| r.get::<_, i64>(0),
-        )?;
-    }
-    Ok(total)
-}
+use std::path::Path;
 
 /// Delete one project: queue the cleanup of its published projections,
 /// forget its dependency-index entries, purge its graph cache (with
@@ -35,20 +23,13 @@ fn still_present(
 /// has no graph cache, and the `gf-cache` folder beside it, which may be a
 /// link out of the data folder, is never followed.
 pub(crate) fn delete_project(
-    db: &Connection,
+    db: &crate::db::Connection,
     p: &store::Principal,
     identifier: &str,
     mut removed: Value,
     graph_cache: bool,
 ) -> Result<Value> {
-    let connectors: Vec<String> = rows(
-        db,
-        "SELECT id FROM am_connectors WHERE repository_id=? ORDER BY id",
-        [identifier],
-    )?
-    .iter()
-    .map(|c| s(c, "id").to_string())
-    .collect();
+    let connectors = sql::connector_ids(db, identifier).map_err(deletion::failed)?;
     crate::projection::enqueue(db, identifier, "project_deleted")?;
     removed["references"] =
         deletion::forget_project_references(db, &p.workspace, identifier, &connectors)?;
@@ -56,7 +37,7 @@ pub(crate) fn delete_project(
         crate::graph_materialize::purge(&cache)?;
     }
     crate::passage_index::clear(db, identifier)?;
-    db.execute("DELETE FROM repo_projects WHERE id=?", [identifier])?;
+    sql::delete_project_row(db, identifier).map_err(deletion::failed)?;
     graphicle_memory::cache::clear(identifier).map_err(Error::bad)?;
     deletion::project_receipt(db, p, identifier, &connectors, removed)
 }
@@ -66,7 +47,7 @@ pub(crate) fn delete_project(
 /// first, each with its own receipt, and the project's receipt names them;
 /// `removed` joins the project's receipt's `removed`.
 fn delete_with_copies(
-    db: &Connection,
+    db: &crate::db::Connection,
     p: &store::Principal,
     identifier: &str,
     mut removed: Value,
@@ -93,10 +74,11 @@ fn delete_with_copies(
 /// echo the `plan_hash` of `retention.preview`, so exactly the previewed
 /// documents are forgotten.
 fn apply_source_retention(
-    db: &Connection,
+    db: &crate::db::Connection,
     p: &store::Principal,
     repository: &Value,
     args: &Value,
+    effects: &mut Vec<Effect>,
 ) -> Result<Value> {
     let identifier = s(repository, "id");
     let policy = crate::retention::SourcePolicy::from_args(args)?;
@@ -106,7 +88,7 @@ fn apply_source_retention(
             "The retention plan changed or was not previewed; run retention.preview and pass its plan_hash",
         ));
     }
-    let policy_value = json!(policy);
+    let policy = graphicle_store::lifecycle::SourceRetentionPolicy::from(&policy);
     let mut receipts = Vec::new();
     let mut forgotten_documents = 0usize;
     for (connector, documents) in &plan.documents {
@@ -114,35 +96,24 @@ fn apply_source_retention(
         for batch in listed.chunks(deletion::MAX_SCOPE_DOCUMENTS) {
             let scope =
                 Scope::document_set(connector, batch.iter().map(|d| (*d).clone()).collect());
-            let started = now();
-            let forget_plan = deletion::plan(db, &p.workspace, identifier, &scope)?;
-            if forget_plan.sources() == 0 {
+            let history = deletion::history(db)?;
+            let mut probe = deletion::serving_probe(db, repository, p);
+            let outcome = db
+                .erase(
+                    &deletion::gscope(p, Some(identifier)),
+                    identifier,
+                    &scope.target(),
+                    Some(&policy),
+                    &history,
+                    &mut probe,
+                )
+                .map_err(Error::from)?;
+            effects.extend(outcome.effects);
+            let Some(report) = outcome.value else {
                 continue;
-            }
-            crate::projection::enqueue(db, identifier, "source_forgotten")?;
-            let since = forget_plan.since().map(str::to_string);
-            let forgotten =
-                deletion::forget(db, &p.workspace, identifier, &scope, since.as_deref())?;
-            let erased = deletion::erase(db, identifier, &scope)?;
-            graphicle_memory::cache::clear(identifier).map_err(Error::bad)?;
-            store::event(
-                db,
-                identifier,
-                "source_forgotten",
-                json!({"derived_records_removed":forgotten["memories"],"retention":true}),
-            )?;
+            };
             forgotten_documents += batch.len();
-            receipts.push(deletion::policy_receipt(
-                db,
-                p,
-                repository,
-                "retention.forget",
-                forget_plan,
-                &started,
-                forgotten,
-                erased,
-                Some(&policy_value),
-            )?);
+            receipts.push(serde_json::from_str(&report.receipt.detail).map_err(Error::bad)?);
         }
     }
     Ok(json!({
@@ -163,36 +134,29 @@ impl Store {
         operation: &str,
         args: &Value,
     ) -> Result<Value> {
-        let mut result = self.authorized(workspace,token,"admin",|db,p| {
+        let (mut result, effects) = self.authorized(workspace,token,"admin",|db,p| {
+            let mut effects = Vec::new();
             let repository=repo(db,p,string(args,"repository_id",100)?)?;
             let identifier=s(&repository,"id");
-            match operation {
+            let result = match operation {
                 "connector.state" | "connector.delete" | "source.forget"=>{
                     let connector=string(args,"connector_id",100)?;
-                    one(db,"SELECT id FROM am_connectors WHERE repository_id=? AND id=?",params![identifier,connector])?.ok_or_else(||Error::bad("Connector unavailable"))?;
+                    if !sql::connector_exists(db,identifier,connector).map_err(deletion::failed)? {return Err(Error::bad("Connector unavailable"));}
                     if operation!="connector.state" {
                         let scope=if operation=="connector.delete" {Scope::connector(connector)} else {Scope::documents(connector,&args["document_ids"])?};
-                        // Capture coverage first; forget, erase, verify and sign in one transaction.
-                        let started=now();
-                        let plan=deletion::plan(db,&p.workspace,identifier,&scope)?;
-                        if operation=="source.forget" && plan.sources()==0 {return Err(Error::bad("None of these documents exist in this connector"));}
-                        crate::projection::enqueue(db,identifier,if operation=="connector.delete" {"connector_deleted"} else {"source_forgotten"})?;
-                        let since=plan.since().map(str::to_string);
-                        let forgotten=deletion::forget(db,&p.workspace,identifier,&scope,since.as_deref())?;
-                        let erased=deletion::erase(db,identifier,&scope)?;
-                        // In-process features and layouts of forgotten text go now, not at expiry.
-                        graphicle_memory::cache::clear(identifier).map_err(Error::bad)?;
-                        let derived=forgotten["memories"].clone();
-                        store::event(db,identifier,"source_forgotten",json!({"derived_records_removed":derived}))?;
-                        let receipt=deletion::receipt(db,p,&repository,operation,plan,&started,forgotten,erased)?;
-                        return Ok(json!({"deleted":true,"derived_records_removed":derived,"local_backups_are_separate":true,"receipt":receipt}));
+                        let history=deletion::history(db)?;
+                        let mut probe=deletion::serving_probe(db,&repository,p);
+                        let outcome=db.erase(&deletion::gscope(p,Some(identifier)),identifier,&scope.target(),None,&history,&mut probe).map_err(Error::from)?;
+                        effects.extend(outcome.effects);
+                        let report=outcome.value.expect("a caller-chosen erase always reports");
+                        let derived=report.derived_records_removed;
+                        let receipt:Value=serde_json::from_str(&report.receipt.detail).map_err(Error::bad)?;
+                        return Ok((json!({"deleted":true,"derived_records_removed":derived,"local_backups_are_separate":true,"receipt":receipt}),effects));
                     }
                     let state=string(args,"state",20)?;
                     if !["active","paused"].contains(&state){return Err(Error::bad("Activate or pause this connector"));}
-                    db.execute("UPDATE am_connectors SET state=?,generation=generation+1,cursor=NULL,last_sync=NULL WHERE id=?",params![state,connector])?;
-                    db.execute("DELETE FROM am_connector_stage WHERE connector_id=?",[connector])?;
-                    db.execute("DELETE FROM am_model_cache WHERE repository_id=?",[identifier])?;
-                    store::invalidate(db,identifier)?;
+                    sql::set_connector_state(db,identifier,connector,state).map_err(deletion::failed)?;
+                    graphicle_memory::cache::clear(identifier).map_err(Error::bad)?;
                     Ok(json!({"state":state,"remote_sources_withheld_until_sync":state=="active"}))
                 },
                 "project.delete"=>{
@@ -201,77 +165,43 @@ impl Store {
                 },
                 "storage.prune"=>{
                     let keep=integer(args,"keep_snapshots",20,1000)?.max(1);
-                    let snapshots=rows(db,"SELECT sha256,manifest FROM repo_snapshots WHERE repository_id=? ORDER BY created_at DESC,sha256",[identifier])?;
-                    let mut keep_snapshots:BTreeSet<String>=snapshots.iter().take(keep).map(|r|s(r,"sha256").to_string()).collect();
-                    keep_snapshots.insert(s(&repository,"snapshot").to_string());
-                    for run in rows(db,"SELECT start_snapshot,end_snapshot FROM repo_runs WHERE repository_id=?",[identifier])? {
-                        for key in ["start_snapshot","end_snapshot"] {if let Some(v)=run[key].as_str(){keep_snapshots.insert(v.to_string());}}
-                    }
-                    let mut objects:BTreeSet<String>=store::heads(db,identifier)?.into_values().collect();
-                    let mut pruned:Vec<String>=Vec::new();
-                    let (mut snapshots_removed,mut objects_removed,mut originals_removed)=(Vec::new(),Vec::new(),Vec::new());
-                    for snapshot in &snapshots {
-                        if keep_snapshots.contains(s(snapshot,"sha256")) {
-                            let manifest:Value=serde_json::from_str(s(snapshot,"manifest"))?;
-                            for value in manifest.as_object().into_iter().flat_map(|o|o.values()) {if let Some(sha)=value["sha256"].as_str(){objects.insert(sha.to_string());}}
-                        } else {
-                            db.execute("DELETE FROM repo_snapshots WHERE repository_id=? AND sha256=?",params![identifier,s(snapshot,"sha256")])?;
-                            snapshots_removed.push(s(snapshot,"sha256").to_string());
-                        }
-                    }
-                    for revision in rows(db,"SELECT r.data FROM repo_memory_revisions r JOIN repo_memories m ON m.id=r.memory_id WHERE m.repository_id=?",[identifier])? {
-                        let mut memory:Value=serde_json::from_str(s(&revision,"data"))?;decode(&mut memory,"data")?;
-                        for sha in memory["data"]["dependencies"].as_object().into_iter().flat_map(|o|o.values()).filter_map(Value::as_str){objects.insert(sha.to_string());}
-                    }
-                    let mut freed=0;
-                    for object in rows(db,"SELECT sha256,bytes FROM repo_objects WHERE repository_id=?",[identifier])? {
-                        if !objects.contains(s(&object,"sha256")){freed+=object["bytes"].as_u64().unwrap_or(0);db.execute("DELETE FROM repo_objects WHERE repository_id=? AND sha256=?",params![identifier,s(&object,"sha256")])?;objects_removed.push(s(&object,"sha256").to_string());}
-                    }
-                    let syncs_removed=db.execute("DELETE FROM repo_syncs WHERE repository_id=? AND state NOT IN ('pending','preparing')",[identifier])?;
-                    let mut originals_freed=0;
-                    for original in rows(db,"SELECT source_id,sha256,text_sha256,length(bytes) AS bytes FROM am_original_documents WHERE repository_id=?",[identifier])? {
-                        // Keep originals referenced by any retained source object, including snapshots.
-                        let current=one(db,"SELECT 1 AS yes FROM am_connector_docs WHERE connector_id IN (SELECT id FROM am_connectors WHERE repository_id=?) AND 'connector:'||connector_id||':'||id=? AND present=1 AND json_extract(metadata,'$.provider_metadata.original_sha256')=?",params![identifier,s(&original,"source_id"),s(&original,"sha256")])?.is_some();
-                        if !current && !objects.contains(s(&original,"text_sha256")){
-                            originals_freed+=original["bytes"].as_u64().unwrap_or(0);db.execute("DELETE FROM am_original_documents WHERE repository_id=? AND source_id=? AND sha256=?",params![identifier,s(&original,"source_id"),s(&original,"sha256")])?;
-                            originals_removed.push((s(&original,"source_id").to_string(),s(&original,"sha256").to_string()));
-                        }
-                    }
+                    let outcome=sql::prune_storage(db,identifier,keep,s(&repository,"snapshot")).map_err(deletion::failed)?;
                     // The passage index keeps the terms of files that changed or went
                     // away until it is merged: merged here, so they go too.
                     crate::passage_index::merge_on(db,identifier)?;
-                    let mut result=json!({"bytes_reclaimed":freed+originals_freed,"original_bytes_reclaimed":originals_freed,"kept_snapshots":keep_snapshots.len(),"memory_revisions_preserved":true});
-                    if !(snapshots_removed.is_empty() && objects_removed.is_empty() && originals_removed.is_empty()) {
+                    let mut result=json!({"bytes_reclaimed":outcome.freed+outcome.originals_freed,"original_bytes_reclaimed":outcome.originals_freed,"kept_snapshots":outcome.kept_snapshots,"memory_revisions_preserved":true});
+                    if !(outcome.snapshots_removed.is_empty() && outcome.objects_removed.is_empty() && outcome.originals_removed.is_empty()) {
                         // Re-count what was pruned, then sign: no silent deletion.
-                        let remaining=json!({
-                            "repo_snapshots":still_present(db,"SELECT count(*) FROM repo_snapshots WHERE repository_id=? AND sha256=?",identifier,snapshots_removed.iter().map(|k|vec![k.clone()]))?,
-                            "repo_objects":still_present(db,"SELECT count(*) FROM repo_objects WHERE repository_id=? AND sha256=?",identifier,objects_removed.iter().map(|k|vec![k.clone()]))?,
-                            "am_original_documents":still_present(db,"SELECT count(*) FROM am_original_documents WHERE repository_id=? AND source_id=? AND sha256=?",identifier,originals_removed.iter().map(|(a,b)|vec![a.clone(),b.clone()]))?,
-                        });
-                        pruned.extend(snapshots_removed.iter().map(|k|format!("snapshot:{k}")));
-                        pruned.extend(objects_removed.iter().map(|k|format!("object:{k}")));
-                        pruned.extend(originals_removed.iter().map(|(a,b)|format!("original:{a}@{b}")));
-                        let removed=json!({"repo_snapshots":snapshots_removed.len(),"repo_objects":objects_removed.len(),"repo_syncs":syncs_removed,"am_original_documents":originals_removed.len(),"bytes":freed+originals_freed});
+                        let remaining=sql::prune_remaining(db,identifier,&outcome).map_err(deletion::failed)?;
+                        let mut pruned:Vec<String>=Vec::new();
+                        pruned.extend(outcome.snapshots_removed.iter().map(|k|format!("snapshot:{k}")));
+                        pruned.extend(outcome.objects_removed.iter().map(|k|format!("object:{k}")));
+                        pruned.extend(outcome.originals_removed.iter().map(|(a,b)|format!("original:{a}@{b}")));
+                        let removed=json!({"repo_snapshots":outcome.snapshots_removed.len(),"repo_objects":outcome.objects_removed.len(),"repo_syncs":outcome.syncs_removed,"am_original_documents":outcome.originals_removed.len(),"bytes":outcome.freed+outcome.originals_freed});
                         result["receipt"]=deletion::rows_receipt(db,p,identifier,"storage.prune","storage",json!({"keep_snapshots":keep}),removed,&pruned,remaining,false)?;
                     }
                     Ok(result)
                 },
                 "retention.apply"=>{
                     if args.get("sources").is_some_and(|v|!v.is_null()) {
-                        return apply_source_retention(db,p,&repository,args);
+                        return apply_source_retention(db,p,&repository,args,&mut effects).map(|r|(r,effects));
                     }
                     let retention=crate::retention::Retention::from_args(args)?;
-                    let mut result=crate::retention::apply(db,identifier,&retention)?;
-                    let removed=result["deleted"].clone();
-                    if removed.as_object().is_some_and(|counts|counts.values().any(|n|n.as_u64().unwrap_or(0)>0)) {
-                        let remaining=crate::retention::remaining(db,identifier,&retention)?;
-                        result["receipt"]=deletion::rows_receipt(db,p,identifier,"retention.graph","graph_by_products",json!(retention),removed,&[],remaining,false)?;
+                    let retained=deletion::retained(db)?;
+                    let history=deletion::history(db)?;
+                    let trim=db.retention_trim(&deletion::gscope(p,Some(identifier)),identifier,&graphicle_store::lifecycle::RetentionPolicy::from(&retention),None,&retained,&history).map_err(Error::from)?;
+                    let deleted:serde_json::Map<String,Value>=trim.deleted.iter().map(|(k,n)|(k.clone(),json!(n))).collect();
+                    let mut result=json!({"retention":retention,"deleted":deleted});
+                    if let Some(receipt)=&trim.receipt {
+                        result["receipt"]=serde_json::from_str(&receipt.detail).map_err(Error::bad)?;
                     }
                     Ok(result)
                 },
                 _=>Err(Error::bad("Unknown maintenance operation"))
-            }
+            }?;
+            Ok((result, effects))
         })?;
+        crate::effects::run(self, graphicle_store::Outcome::new((), effects));
         if result.get("receipt").is_some() {
             // After commit, flush the deleted pages' old images out of the WAL.
             result["storage"] = deletion::checkpoint(self)?;
@@ -321,7 +251,7 @@ impl Store {
         let backup = scratch.connect()?;
         // A portable source backup must not silently contain unusable encrypted
         // credentials or require copying the device's master key beside it.
-        backup.execute_batch("BEGIN; UPDATE am_connectors SET state='paused',last_sync=NULL,cursor=NULL,generation=generation+1 WHERE credential_env LIKE 'secret:%' OR credential_env LIKE 'oauth:%'; UPDATE am_projection_cleanup SET state='paused',lease_token=NULL,lease_until=NULL WHERE state!='complete'; UPDATE am_jobs SET state='cancelled' WHERE state IN ('queued','retry','running'); DELETE FROM am_secrets; COMMIT;")?;
+        backup.execute_batch(sql::SCRUB_BACKUP_POSTGRES)?;
         // Sessions, provisioning tokens and paid entitlements are scrubbed
         // on any store that has the team and commerce tables, whichever
         // edition takes the backup; then installed extensions scrub their
@@ -341,52 +271,19 @@ impl Store {
 
     /// [`Store::backup`] of a SQLite store, as every SQLite release wrote it.
     fn backup_sqlite(&self, path: &Path) -> Result<Value> {
-        #[cfg(unix)]
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let file = options.open(path)?;
-        drop(file);
-        let result = (|| {
-            let source = self.connect()?;
-            source
-                .sqlite_connection()
-                .ok_or_else(|| Error::bad("Not a SQLite store"))?
-                .backup(
-                    rusqlite::MAIN_DB,
-                    path,
-                    None::<fn(rusqlite::backup::Progress)>,
-                )
-                .map_err(crate::db::Error::from)?;
-            // Opened as every SQLite release opened it: the data folder may
-            // be reached through a link.
-            let backup = crate::db::Connection::from_sqlite(
-                rusqlite::Connection::open(path).map_err(crate::db::Error::from)?,
-                path,
-            );
-            // A portable source backup must not silently contain unusable encrypted
-            // credentials or require copying the device's master key beside it.
-            backup.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; BEGIN IMMEDIATE; UPDATE am_connectors SET state='paused',last_sync=NULL,cursor=NULL,generation=generation+1 WHERE credential_env LIKE 'secret:%' OR credential_env LIKE 'oauth:%'; UPDATE am_projection_cleanup SET state='paused',lease_token=NULL,lease_until=NULL WHERE state!='complete'; UPDATE am_jobs SET state='cancelled' WHERE state IN ('queued','retry','running'); DELETE FROM am_secrets; COMMIT;")?;
-            // Sessions, provisioning tokens and paid entitlements are scrubbed
-            // on any store that has the team and commerce tables, whichever
-            // edition takes the backup; then installed extensions scrub their
-            // own tables, before the copy is compacted.
-            crate::store_compat::scrub_backup(&backup)?;
-            crate::extension::installed().scrub_backup(&backup)?;
-            backup.execute_batch("VACUUM;")?;
-            let check: String = backup.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-            if check != "ok" {
-                return Err(Error::bad("Backup integrity verification failed"));
-            }
-            Ok(
-                json!({"path":path,"created_at":now(),"integrity":"ok","contains_private_sources":true,"provider_credentials_included":false,"reconnect_accounts_after_restore":true}),
-            )
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(path);
-        }
-        result
+        let source = self.connect()?;
+        sql::backup_sqlite(&source, path, &|backup| {
+            // Sessions, provisioning tokens and paid entitlements are
+            // scrubbed on any store that has the team and commerce tables,
+            // whichever edition takes the backup; then installed extensions
+            // scrub their own tables, before the copy is compacted.
+            crate::store_compat::scrub_backup(backup)
+                .and_then(|_| crate::extension::installed().scrub_backup(backup))
+                .map_err(|e| crate::db::Error::Other(e.message))
+        })
+        .map_err(deletion::failed)?;
+        Ok(
+            json!({"path":path,"created_at":now(),"integrity":"ok","contains_private_sources":true,"provider_credentials_included":false,"reconnect_accounts_after_restore":true}),
+        )
     }
 }

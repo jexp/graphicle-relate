@@ -1913,12 +1913,15 @@ fn next_context(
     let files = context.files.get_or_insert_with(|| {
         let paths = run
             .store
-            .authorized_read(workspace, token, "read", |db, p| {
-                crate::store::repo(db, p, id)?;
-                Ok(crate::store::heads(db, id)?
-                    .into_keys()
-                    .collect::<BTreeSet<String>>())
-            })
+            .read_as(
+                &crate::store::read_scope(workspace, token, "read"),
+                |db, p| {
+                    crate::store::repo(db, p, id)?;
+                    Ok(crate::store::heads(db, id)?
+                        .into_keys()
+                        .collect::<BTreeSet<String>>())
+                },
+            )
             .unwrap_or_default();
         let mut roots = vec![project.to_string_lossy().trim_end_matches('/').to_string()];
         if let Ok(real) = project.canonicalize() {
@@ -1934,15 +1937,18 @@ fn next_context(
     });
     let mut defines = |names: &[String]| {
         run.store
-            .authorized_read(workspace, token, "read", |db, p| {
-                crate::store::repo(db, p, id)?;
-                Ok(crate::identifier_arm::defining_files(
-                    db,
-                    id,
-                    names,
-                    CONTEXT_DEFINITIONS,
-                ))
-            })
+            .read_as(
+                &crate::store::read_scope(workspace, token, "read"),
+                |db, p| {
+                    crate::store::repo(db, p, id)?;
+                    Ok(crate::identifier_arm::defining_files(
+                        db,
+                        id,
+                        names,
+                        CONTEXT_DEFINITIONS,
+                    ))
+                },
+            )
             .unwrap_or_else(|_| vec![Vec::new(); names.len()])
     };
     let mut left_out: Vec<Value> = Vec::new();

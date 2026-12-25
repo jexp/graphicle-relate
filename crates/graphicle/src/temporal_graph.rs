@@ -1,14 +1,20 @@
 //! Repository-scoped, append-only valid/recorded-time graph assertions.
-use crate::db::{Connection, params};
+use crate::db::Connection;
 use crate::{
-    Error, Result, graph_projection,
-    store::{one, rows, s},
+    Error, Result,
+    graph_projection::{self, scope},
+    store::s,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use graphicle::graph::Graph;
 use graphicle_memory::graph::canonical::AliasSet;
+use graphicle_store::{
+    Budget,
+    episode::EpisodeStore,
+    temporal::{AliasEvent, Observation, TemporalStore},
+};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn instant(value: &str) -> Result<i64> {
     DateTime::parse_from_rfc3339(value)
@@ -25,42 +31,40 @@ pub fn clock() -> i64 {
 }
 
 pub fn migrate(db: &Connection) -> Result<()> {
-    for row in rows(
-        db,
-        "SELECT repository_id,episode,created_at FROM gf_episodes e WHERE NOT EXISTS(SELECT 1 FROM gf_timeline t WHERE t.repository_id=e.repository_id AND t.episode=e.episode)",
-        [],
-    )? {
-        let at = instant(s(&row, "created_at"))?;
-        observe(
-            db,
-            s(&row, "repository_id"),
-            s(&row, "episode"),
-            "default",
-            at,
-            at,
-            "recording_time_baseline",
-        )?;
+    let mut observations: BTreeMap<String, Vec<Observation>> = BTreeMap::new();
+    for episode in db.untimed_episodes()? {
+        let at = instant(&episode.created_at)?;
+        observations
+            .entry(episode.repository)
+            .or_default()
+            .push(Observation {
+                episode: episode.episode,
+                branch: "default".into(),
+                valid_us: at,
+                recorded_us: at,
+                origin: "recording_time_baseline".into(),
+            });
     }
-    // A pre-migration reverted proposal has lost its acceptance timestamp.
-    // Do not invent historical acceptance. Current accepted rows are known.
-    // Shared proposals only: a namespace's (restored, or written by an
-    // extension) never becomes the shared alias history. This runs before
-    // the store gains its namespace columns, and without them no proposal is
-    // a namespace's.
-    let shared = if crate::store::column_exists(db, "gf_alias_proposals", "memory_namespace")? {
-        " AND p.memory_namespace IS NULL"
-    } else {
-        ""
-    };
-    for row in rows(
-        db,
-        &format!(
-            "SELECT * FROM gf_alias_proposals p WHERE state='accepted'{shared} AND NOT EXISTS(SELECT 1 FROM gf_aliases a WHERE a.repository_id=p.repository_id AND a.proposal_id=p.id)"
-        ),
-        [],
-    )? {
-        let at = instant(s(&row, "decided_at"))?;
-        alias_event(db, s(&row, "repository_id"), &row, true, at, at)?;
+    for (repository, observations) in observations {
+        db.observe(&scope("", &repository), &repository, &observations)?;
+    }
+    let mut events: BTreeMap<String, Vec<AliasEvent>> = BTreeMap::new();
+    for alias in db.unrecorded_aliases()? {
+        let at = instant(&alias.decided_at)?;
+        events
+            .entry(alias.repository)
+            .or_default()
+            .push(AliasEvent {
+                proposal: alias.proposal,
+                from_node: alias.from_node,
+                to_node: alias.to_node,
+                active: true,
+                valid_us: at,
+                recorded_us: at,
+            });
+    }
+    for (repository, events) in events {
+        db.alias_events(&scope("", &repository), &repository, &events)?;
     }
     Ok(())
 }
@@ -77,8 +81,17 @@ pub fn observe(
     if branch.is_empty() || branch.len() > 256 || branch.chars().any(char::is_control) {
         return Err(Error::bad("Invalid timeline branch"));
     }
-    db.execute("INSERT INTO gf_timeline(repository_id,branch,episode,valid_us,recorded_us,origin) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING",
-        params![repository,branch,episode,valid,recorded,origin])?;
+    db.observe(
+        &scope("", repository),
+        repository,
+        &[Observation {
+            episode: episode.into(),
+            branch: branch.into(),
+            valid_us: valid,
+            recorded_us: recorded,
+            origin: origin.into(),
+        }],
+    )?;
     Ok(())
 }
 
@@ -133,27 +146,31 @@ pub fn select(db: &Connection, workspace: &str, repository: &str, args: &Value) 
     }
     if temporal {
         let valid = optional_timestamp(args, "valid_at")?.unwrap_or_else(clock);
-        let row=one(db,"SELECT episode,valid_us,recorded_us,origin FROM gf_timeline WHERE repository_id=? AND branch=? AND valid_us<=? AND recorded_us<=? ORDER BY valid_us DESC,recorded_us DESC,id DESC LIMIT 1",params![repository,branch,valid,known])?
-            .ok_or_else(||Error::bad("No graph known at the requested valid/recorded time"))?;
+        let entry = db
+            .timeline_at(
+                &scope(workspace, repository),
+                repository,
+                branch,
+                valid,
+                known,
+            )?
+            .ok_or_else(|| Error::bad("No graph known at the requested valid/recorded time"))?;
         Ok(View {
-            episode: s(&row, "episode").into(),
+            episode: entry.episode,
             valid,
             known,
-            metadata: json!({"valid_at":formatted(valid),"known_at":formatted(known),"branch":branch,"assertion_valid_from":formatted(row["valid_us"].as_i64().unwrap_or(0)),"recorded_at":formatted(row["recorded_us"].as_i64().unwrap_or(0)),"origin":row["origin"]}),
+            metadata: json!({"valid_at":formatted(valid),"known_at":formatted(known),"branch":branch,"assertion_valid_from":formatted(entry.valid_us),"recorded_at":formatted(entry.recorded_us),"origin":entry.origin}),
         })
     } else {
         let selector = args["as_of"].as_str().unwrap_or("latest");
         let episode = graph_projection::resolve_episode(db, workspace, repository, selector)?;
-        let row = one(
-            db,
-            "SELECT created_at FROM gf_episodes WHERE repository_id=? AND episode=?",
-            params![repository, episode],
-        )?
-        .ok_or_else(|| Error::bad("Unknown graph episode"))?;
+        let row = db
+            .episode(&scope(workspace, repository), repository, &episode)?
+            .ok_or_else(|| Error::bad("Unknown graph episode"))?;
         let valid = if matches!(selector, "latest" | "working") {
             clock()
         } else {
-            instant(s(&row, "created_at"))?
+            instant(&row.created_at)?
         };
         Ok(View {
             episode,
@@ -172,25 +189,39 @@ pub fn alias_event(
     valid: i64,
     recorded: i64,
 ) -> Result<()> {
-    db.execute("INSERT INTO gf_aliases(repository_id,proposal_id,from_node,to_node,active,valid_us,recorded_us) VALUES(?,?,?,?,?,?,?)",
-        params![repository,s(proposal,"id"),s(proposal,"from_node"),s(proposal,"to_node"),active,valid,recorded])?;
+    db.alias_events(
+        &scope("", repository),
+        repository,
+        &[AliasEvent {
+            proposal: s(proposal, "id").into(),
+            from_node: s(proposal, "from_node").into(),
+            to_node: s(proposal, "to_node").into(),
+            active,
+            valid_us: valid,
+            recorded_us: recorded,
+        }],
+    )?;
     Ok(())
 }
 
 pub fn aliases_at(db: &Connection, repository: &str, valid: i64, known: i64) -> Result<AliasSet> {
-    let active = rows(
-        db,
-        "SELECT from_node,to_node FROM (SELECT *,row_number() OVER (PARTITION BY proposal_id ORDER BY valid_us DESC,recorded_us DESC,id DESC) AS ordinal FROM gf_aliases WHERE repository_id=? AND valid_us<=? AND recorded_us<=?) WHERE ordinal=1 AND active=1 ORDER BY proposal_id LIMIT 10001",
-        params![repository, valid, known],
+    let active = db.aliases_at(
+        &scope("", repository),
+        repository,
+        valid,
+        known,
+        Budget {
+            max_rows: 10_000,
+            max_bytes: u64::MAX,
+        },
     )?;
-    if active.len() > 10000 {
+    if active.truncated.is_some() {
         return Err(Error::bad("Historical alias view exceeds 10000 aliases"));
     }
     let mut set = AliasSet::new();
-    for row in active {
-        set.union(s(&row, "from_node"), s(&row, "to_node"));
+    for (from, to) in &active.items {
+        set.union(from, to);
     }
-
     Ok(set)
 }
 
@@ -201,40 +232,44 @@ pub fn hyperedges_at(
     known: i64,
     graph: &Graph,
 ) -> Result<(Vec<Value>, bool)> {
-    let mut latest = rows(
-        db,
-        "SELECT hyperedge_id,episode,relation,members,attributes,active,valid_us,recorded_us FROM (SELECT *,row_number() OVER (PARTITION BY hyperedge_id ORDER BY valid_us DESC,recorded_us DESC,id DESC) AS ordinal FROM gf_hyperedges WHERE repository_id=? AND valid_us<=? AND recorded_us<=?) WHERE ordinal=1 AND active=1 ORDER BY hyperedge_id LIMIT 1001",
-        params![repository, valid, known],
+    let latest = db.hyperedges_at(
+        &scope("", repository),
+        repository,
+        valid,
+        known,
+        Budget {
+            max_rows: 1000,
+            max_bytes: u64::MAX,
+        },
     )?;
-    let truncated = latest.len() > 1000;
-    latest.truncate(1000);
-    for row in &mut latest {
-        crate::store::decode(row, "members")?;
-        crate::store::decode(row, "attributes")?;
-    }
     let known_nodes = graph
         .nodes()
         .iter()
         .filter_map(|n| n.id.as_str())
         .collect::<BTreeSet<_>>();
-    Ok((
-        latest
+    let mut out = Vec::with_capacity(latest.items.len());
+    for row in latest.items {
+        let members: Value = serde_json::from_str(&row.members)?;
+        let unresolved: Vec<Value> = members
+            .as_array()
             .into_iter()
-            .map(|mut r| {
-                r["unresolved_members"] = json!(
-                    r["members"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|v| !v.as_str().is_some_and(|id| known_nodes.contains(id)))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                );
-                r["valid_from"] = json!(formatted(r["valid_us"].as_i64().unwrap_or(0)));
-                r["recorded_at"] = json!(formatted(r["recorded_us"].as_i64().unwrap_or(0)));
-                r
-            })
-            .collect(),
-        truncated,
-    ))
+            .flatten()
+            .filter(|v| !v.as_str().is_some_and(|id| known_nodes.contains(id)))
+            .cloned()
+            .collect();
+        out.push(json!({
+            "hyperedge_id": row.hyperedge,
+            "episode": row.episode,
+            "relation": row.relation,
+            "members": members,
+            "attributes": serde_json::from_str::<Value>(&row.attributes)?,
+            "active": 1,
+            "valid_us": row.valid_us,
+            "recorded_us": row.recorded_us,
+            "unresolved_members": unresolved,
+            "valid_from": formatted(row.valid_us),
+            "recorded_at": formatted(row.recorded_us),
+        }));
+    }
+    Ok((out, latest.truncated.is_some()))
 }

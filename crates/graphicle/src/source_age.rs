@@ -257,20 +257,23 @@ pub fn annotate(links: &crate::doc_links::Lookup<'_>, hits: &mut [Value]) -> Res
     };
     // The code each excerpt names, read before the dates so one Git walk
     // dates the excerpts' files and the named code's files together.
-    let mut named: Vec<Vec<(String, String)>> = Vec::with_capacity(hits.len());
-    for hit in hits.iter() {
+    let mut asked = Vec::new();
+    let mut asked_at = Vec::new();
+    for (index, hit) in hits.iter().enumerate() {
         let source = &hit["source"];
-        let mentions = match (
+        if let (Some(_), Some(a), Some(b)) = (
             files(hit),
             source["byte_start"].as_u64(),
             source["byte_end"].as_u64(),
         ) {
-            (Some(_), Some(a), Some(b)) => {
-                links.code_named_in(s(source, "id"), s(source, "sha256"), a as usize, b as usize)?
-            }
-            _ => Vec::new(),
-        };
-        named.push(mentions);
+            asked.push((s(source, "id"), s(source, "sha256"), a as usize, b as usize));
+            asked_at.push(index);
+        }
+    }
+    let mut found = links.code_named_in(&asked)?.into_iter();
+    let mut named: Vec<Vec<(String, String)>> = vec![Vec::new(); hits.len()];
+    for index in asked_at {
+        named[index] = found.next().unwrap_or_default();
     }
     let mut paths: BTreeSet<String> = hits.iter().filter_map(files).collect();
     for mentions in &named {

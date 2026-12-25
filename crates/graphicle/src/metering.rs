@@ -85,21 +85,22 @@
 //! ([`refusal`]). The owner capability is never asked. The local command line
 //! and capture hooks are counted, never refused for a quota. Core installs no
 //! extension, so it refuses and caps nothing.
-use crate::db::{Connection, TransactionBehavior, params};
+use crate::db::Connection;
 use crate::{
     Error, Result,
     extension::{Access, AccessRequest},
-    store::{Principal, Store, rows},
+    store::{Principal, Store},
 };
 use axum::{
     Json,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use graphicle_store::usage::{ServedCount, ServedKey, UsageMeter, UsageReports};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     future::Future,
     path::PathBuf,
     sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
@@ -129,24 +130,14 @@ const ALIASES: &[(&str, &str)] = &[("evidence.read", "read"), ("runtime.status",
 /// (`graph_link` stores the cross-repository edges): metered as writes, so
 /// their result is never refused after it is saved.
 const WRITES: &[&str] = &["graph.link"];
-/// The label of every MCP HTTP session id this server did not sign.
-pub const UNVERIFIED_SESSION: &str = "mcp:unverified";
-/// The most agent-session labels one credential keeps in a UTC day.
-pub const SESSIONS_PER_DAY: i64 = 200;
-/// The label the calls of a credential's further sessions in a day share
-/// ([`SESSIONS_PER_DAY`]). Client labels always hold a colon, so it names
-/// no client's session.
-pub const OTHER_SESSIONS: &str = "other-sessions";
+pub use graphicle_store::usage::{
+    KEEP_DAYS, OTHER_SESSIONS, SESSION_DAYS, SESSIONS_PER_DAY, UNVERIFIED_SESSION,
+};
 /// How long after its first unrecorded count a batch is written.
 pub const FLUSH_DELAY: Duration = Duration::from_secs(5);
 /// The longest a usage report waits for the write lock to record this
 /// process's counts first ([`flush_briefly`]).
 pub const REPORT_WAIT: Duration = Duration::from_secs(1);
-/// Days a session's own rows are kept before they are folded into rows
-/// without a session.
-pub const SESSION_DAYS: i64 = 90;
-/// Days rows are kept: 25 months, as the request counters.
-pub const KEEP_DAYS: i64 = 760;
 /// How long a flush waits for a batch another thread is writing, and for
 /// results still being counted.
 const WAIT: Duration = Duration::from_secs(15);
@@ -697,7 +688,7 @@ fn flush_waiting(store: &Store, waits: Waits) -> Result<usize> {
         (number, batch)
     };
     let written = match waits.lock {
-        None => store.transaction(|db| write(db, &batch)),
+        None => store.transaction(|db| Ok(db.record_served(&counters(&batch))?)),
         Some(wait) => write_waiting(store, &batch, wait),
     };
     {
@@ -741,94 +732,30 @@ pub fn flush_all(wait: Duration) {
 
 /// A write transaction that waits at most `wait` for the write lock.
 fn write_waiting(store: &Store, batch: &Counts, wait: Duration) -> Result<()> {
-    let mut db = store.connect()?;
-    db.busy_timeout(wait)?;
-    let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    write(&transaction, batch)?;
-    transaction.commit()?;
-    Ok(())
+    Ok(store.pool.record_served_within(&counters(batch), wait)?)
 }
 
-/// Add a batch to the stored counters; counts of a project deleted since are
-/// dropped. Then the retention of the batch's workspaces.
-fn write(db: &Connection, batch: &Counts) -> Result<()> {
-    let mut insert = db.prepare(
-        "INSERT INTO am_served_usage(repository_id,workspace_id,day,credential_id,session,channel,kind,calls,tokens)
-         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM repo_projects WHERE id=?1 AND workspace_id=?2)
-         ON CONFLICT(repository_id,day,credential_id,session,channel,kind)
-         DO UPDATE SET calls=am_served_usage.calls+excluded.calls,tokens=am_served_usage.tokens+excluded.tokens",
-    )?;
-    let mut workspaces = BTreeSet::new();
-    for (key, count) in batch {
-        let session = day_session(db, key)?;
-        insert.execute(params![
-            key.repository,
-            key.workspace,
-            key.day,
-            key.credential,
-            session,
-            key.channel.as_str(),
-            key.kind,
-            count.calls.min(i64::MAX as u64) as i64,
-            count.tokens.min(i64::MAX as u64) as i64,
-        ])?;
-        workspaces.insert(key.workspace.as_str());
-    }
-    let now = chrono::Utc::now();
-    let fold = (now - chrono::Duration::days(SESSION_DAYS))
-        .format("%Y-%m-%d")
-        .to_string();
-    let cutoff = (now - chrono::Duration::days(KEEP_DAYS))
-        .format("%Y-%m-%d")
-        .to_string();
-    for workspace in workspaces {
-        db.execute(
-            "INSERT INTO am_served_usage(repository_id,workspace_id,day,credential_id,session,channel,kind,calls,tokens)
-             SELECT repository_id,workspace_id,day,credential_id,'',channel,kind,sum(calls),sum(tokens)
-             FROM am_served_usage WHERE workspace_id=?1 AND day<?2 AND session<>''
-             GROUP BY repository_id,workspace_id,day,credential_id,channel,kind
-             ON CONFLICT(repository_id,day,credential_id,session,channel,kind)
-             DO UPDATE SET calls=am_served_usage.calls+excluded.calls,tokens=am_served_usage.tokens+excluded.tokens",
-            params![workspace, fold],
-        )?;
-        db.execute(
-            "DELETE FROM am_served_usage WHERE workspace_id=? AND day<? AND session<>''",
-            params![workspace, fold],
-        )?;
-        db.execute(
-            "DELETE FROM am_served_usage WHERE workspace_id=? AND day<?",
-            params![workspace, cutoff],
-        )?;
-    }
-    Ok(())
-}
-
-/// The session label a counter is written under: its own, unless its
-/// credential already keeps [`SESSIONS_PER_DAY`] other labels that UTC day,
-/// in which case [`OTHER_SESSIONS`].
-fn day_session<'a>(db: &Connection, key: &'a Key) -> Result<&'a str> {
-    if key.session.is_empty() || key.session == UNVERIFIED_SESSION {
-        return Ok(key.session.as_str());
-    }
-    let (known, others): (bool, i64) = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM am_served_usage WHERE workspace_id=?1 AND credential_id=?2 AND day=?3 AND session=?4),
-         (SELECT count(DISTINCT session) FROM am_served_usage WHERE workspace_id=?1 AND credential_id=?2 AND day=?3
-          AND session NOT IN ('',?5,?6))",
-        params![
-            key.workspace,
-            key.credential,
-            key.day,
-            key.session,
-            UNVERIFIED_SESSION,
-            OTHER_SESSIONS
-        ],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    Ok(if known || others < SESSIONS_PER_DAY {
-        key.session.as_str()
-    } else {
-        OTHER_SESSIONS
-    })
+fn counters(batch: &Counts) -> Vec<(ServedKey, ServedCount)> {
+    batch
+        .iter()
+        .map(|(key, count)| {
+            (
+                ServedKey {
+                    workspace: key.workspace.clone(),
+                    repository: key.repository.clone(),
+                    day: key.day.clone(),
+                    credential: key.credential.clone(),
+                    session: key.session.clone(),
+                    channel: key.channel.as_str().to_owned(),
+                    kind: key.kind.clone(),
+                },
+                ServedCount {
+                    calls: count.calls,
+                    tokens: count.tokens,
+                },
+            )
+        })
+        .collect()
 }
 
 fn this_month() -> String {
@@ -911,15 +838,7 @@ pub fn new_session(client: &str) -> String {
 /// digest of its owner capability, which only the store holds, so a client
 /// cannot make an id of its own pass.
 fn session_key(store: &Store, workspace: &str) -> Option<ring::hmac::Key> {
-    let digest: String = store
-        .read(|db| {
-            Ok(db.query_row(
-                "SELECT capability_hash FROM workspaces WHERE id=?",
-                [workspace],
-                |r| r.get(0),
-            )?)
-        })
-        .ok()?;
+    let digest = store.read(|db| Ok(db.owner_digest(workspace)?)).ok()??;
     Some(ring::hmac::Key::new(
         ring::hmac::HMAC_SHA256,
         format!("graphicle mcp session\n{digest}").as_bytes(),
@@ -1287,63 +1206,10 @@ pub const SCOPE: &str = "Tokens of what Graphicle returned: every MCP tool resul
 /// credential, agent session, project and day. Sessions and the other lists
 /// are cut to their largest entries.
 pub fn summary(db: &Connection, workspace: &str, from: &str, to: &str) -> Result<Value> {
-    let scope = params![workspace, from, to];
-    let totals = rows(
-        db,
-        "SELECT coalesce(sum(calls),0) AS calls,coalesce(sum(tokens),0) AS tokens FROM am_served_usage WHERE workspace_id=? AND day>=? AND day<=?",
-        scope,
-    )?
-    .pop()
-    .unwrap_or_else(|| json!({"calls":0,"tokens":0}));
-    let by_channel = rows(
-        db,
-        "SELECT channel,sum(calls) AS calls,sum(tokens) AS tokens FROM am_served_usage WHERE workspace_id=? AND day>=? AND day<=? GROUP BY channel ORDER BY tokens DESC,channel",
-        scope,
-    )?;
-    let by_kind = rows(
-        db,
-        "SELECT channel,kind,sum(calls) AS calls,sum(tokens) AS tokens FROM am_served_usage WHERE workspace_id=? AND day>=? AND day<=? GROUP BY channel,kind ORDER BY tokens DESC,channel,kind LIMIT 100",
-        scope,
-    )?;
-    let by_credential = rows(
-        db,
-        "SELECT u.credential_id,CASE WHEN u.credential_id='owner' THEN 'Workspace owner' ELSE c.label END AS label,
-         CASE WHEN u.credential_id='owner' THEN 'owner' ELSE c.role END AS role,c.revoked_at,
-         sum(u.calls) AS calls,sum(u.tokens) AS tokens
-         FROM am_served_usage u LEFT JOIN credentials c ON c.id=u.credential_id AND c.workspace_id=u.workspace_id
-         WHERE u.workspace_id=? AND u.day>=? AND u.day<=? GROUP BY u.credential_id,c.label,c.role,c.revoked_at ORDER BY tokens DESC,u.credential_id LIMIT 200",
-        scope,
-    )?;
-    let by_session = rows(
-        db,
-        &format!("SELECT session,credential_id,{} AS channels,min(day) AS first_day,max(day) AS last_day,
-         sum(calls) AS calls,sum(tokens) AS tokens FROM am_served_usage
-         WHERE workspace_id=? AND day>=? AND day<=? AND session<>'' GROUP BY session,credential_id ORDER BY tokens DESC,session LIMIT 50",
-            if db.engine() == crate::db::Engine::Sqlite {
-                "group_concat(DISTINCT channel)"
-            } else {
-                "string_agg(DISTINCT channel, ',')"
-            }
-        ),
-        scope,
-    )?;
-    let by_project = rows(
-        db,
-        "SELECT u.repository_id,r.name,sum(u.calls) AS calls,sum(u.tokens) AS tokens FROM am_served_usage u
-         JOIN repo_projects r ON r.id=u.repository_id WHERE u.workspace_id=? AND u.day>=? AND u.day<=?
-         GROUP BY u.repository_id,r.name ORDER BY tokens DESC,u.repository_id LIMIT 100",
-        scope,
-    )?;
-    let daily = rows(
-        db,
-        "SELECT day,sum(calls) AS calls,sum(tokens) AS tokens FROM am_served_usage WHERE workspace_id=? AND day>=? AND day<=? GROUP BY day ORDER BY day",
-        scope,
-    )?;
-    Ok(json!({
-        "calls":totals["calls"],"tokens":totals["tokens"],"counted_with":"cl100k_base",
-        "by_channel":by_channel,"by_kind":by_kind,"by_credential":by_credential,
-        "by_session":by_session,"by_project":by_project,"daily":daily,"scope":SCOPE
-    }))
+    let mut summary = serde_json::to_value(db.served_summary(workspace, from, to)?)?;
+    summary["counted_with"] = json!("cl100k_base");
+    summary["scope"] = json!(SCOPE);
+    Ok(summary)
 }
 
 /// The model calls Graphicle made for `workspace` from day `from` through
@@ -1351,27 +1217,8 @@ pub fn summary(db: &Connection, workspace: &str, from: &str, to: &str) -> Result
 /// requester; `owner` for the owner capability, null for calls outside a
 /// job) and by provider protocol and model. Tokens only, no cost.
 pub fn model_usage(db: &Connection, workspace: &str, from: &str, to: &str) -> Result<Value> {
-    let end = next_day(to)?;
-    let by_credential = rows(
-        db,
-        "SELECT CASE WHEN j.principal_hash IS NULL THEN NULL WHEN j.principal_hash=w.capability_hash THEN 'owner' ELSE cr.id END AS credential_id,
-         count(*) AS calls,coalesce(sum(c.input_tokens),0) AS input_tokens,coalesce(sum(c.output_tokens),0) AS output_tokens
-         FROM am_model_calls c JOIN repo_projects r ON r.id=c.repository_id JOIN workspaces w ON w.id=r.workspace_id
-         LEFT JOIN am_jobs j ON j.id=c.job_id
-         LEFT JOIN credentials cr ON cr.capability_hash=j.principal_hash AND cr.workspace_id=r.workspace_id
-         WHERE r.workspace_id=? AND c.cached=0 AND c.created_at>=? AND c.created_at<?
-         GROUP BY 1 ORDER BY coalesce(sum(c.input_tokens),0)+coalesce(sum(c.output_tokens),0) DESC LIMIT 200",
-        params![workspace, from, end],
-    )?;
-    let by_model = rows(
-        db,
-        "SELECT c.provider,c.model,count(*) AS calls,coalesce(sum(c.input_tokens),0) AS input_tokens,coalesce(sum(c.output_tokens),0) AS output_tokens
-         FROM am_model_calls c JOIN repo_projects r ON r.id=c.repository_id
-         WHERE r.workspace_id=? AND c.cached=0 AND c.created_at>=? AND c.created_at<?
-         GROUP BY c.provider,c.model ORDER BY coalesce(sum(c.input_tokens),0)+coalesce(sum(c.output_tokens),0) DESC,c.provider,c.model LIMIT 200",
-        params![workspace, from, end],
-    )?;
-    Ok(json!({"by_credential":by_credential,"by_model":by_model}))
+    next_day(to)?;
+    Ok(serde_json::to_value(db.model_usage(workspace, from, to)?)?)
 }
 
 /// The UTC day after `day` (`YYYY-MM-DD`).
@@ -1386,6 +1233,8 @@ pub fn next_day(day: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::params;
+    use crate::store::rows;
 
     fn fixture() -> (tempfile::TempDir, Store, String, String, String) {
         let dir = tempfile::tempdir().unwrap();

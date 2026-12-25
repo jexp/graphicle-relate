@@ -26,14 +26,15 @@
 //! a refresh synced something or the data is stale. (`freshness` was taken:
 //! `context`, `status` and the graph replies already carry the reviewed
 //! memory's staleness under that name.)
-use crate::db::{Connection, params};
+use crate::db::Connection;
 use crate::platform::CanonicalExt;
 use crate::{
     Error, Result,
     local::{self, Session},
     model,
-    store::{Store, one, s},
+    store::{Store, s},
 };
+use graphicle_store::{project::ProjectDirectory, query::ProjectSources};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -220,12 +221,8 @@ pub(crate) fn converted_here(
     folder: &Path,
     snapshot: &str,
 ) -> Result<bool> {
-    let record: Option<String> = db
-        .query_row(
-            "SELECT freshness FROM repo_folders WHERE workspace_id=? AND folder_key=?",
-            params![workspace, crate::folders::folder_key(folder)],
-            |row| row.get(0),
-        )
+    let record = db
+        .folder_freshness(workspace, &crate::folders::folder_key(folder))
         .ok()
         .flatten();
     Ok(record
@@ -239,13 +236,10 @@ pub(crate) fn converted_here(
 }
 
 fn write_record(db: &Connection, workspace: &str, folder: &Path, record: &Record) -> Result<()> {
-    db.execute(
-        "UPDATE repo_folders SET freshness=? WHERE workspace_id=? AND folder_key=?",
-        params![
-            serde_json::to_string(record)?,
-            workspace,
-            crate::folders::folder_key(folder)
-        ],
+    db.set_folder_freshness(
+        workspace,
+        &crate::folders::folder_key(folder),
+        &serde_json::to_string(record)?,
     )?;
     Ok(())
 }
@@ -371,40 +365,37 @@ fn check_at(
     folder: Option<&Path>,
 ) -> Result<Check> {
     let started = Instant::now();
-    let baseline = store.authorized_read(&session.workspace, &session.capability, "read", |db, p| {
-        let repository = crate::store::repo(db, p, project)?;
-        if crate::folders::is_pr_scratch(db, project)? {
-            return Ok(None);
-        }
-        let row = match folder {
-            Some(folder) => one(
-                db,
-                "SELECT path,updated_at,freshness FROM repo_folders WHERE workspace_id=? AND folder_key=? AND repository_id=? AND path IS NOT NULL",
-                params![p.workspace, crate::folders::folder_key(folder), project],
-            )?,
-            None => one(
-                db,
-                "SELECT path,updated_at,freshness FROM repo_folders WHERE repository_id=? AND path IS NOT NULL ORDER BY updated_at DESC,path LIMIT 1",
-                [project],
-            )?,
-        };
-        Ok(row.map(|row| Baseline {
-            folder: PathBuf::from(s(&row, "path")),
-            synced_at: s(&row, "updated_at").to_string(),
-            record: row["freshness"]
-                .as_str()
-                .and_then(|text| serde_json::from_str::<Record>(text).ok())
-                .filter(|record| record.v == 1),
-            snapshot: s(&repository, "snapshot").to_string(),
-            binaries: repository["metadata"]["excluded"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|item| item["reason"] == "unsupported_binary")
-                .map(|item| s(item, "path").to_string())
-                .collect(),
-        }))
-    })?;
+    let baseline = store.read_as(
+        &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+        |db, p| {
+            let repository = crate::store::repo(db, p, project)?;
+            if crate::folders::is_pr_scratch(db, project)? {
+                return Ok(None);
+            }
+            let row = db.folder_baseline(
+                &p.workspace,
+                project,
+                folder.map(crate::folders::folder_key).as_deref(),
+            )?;
+            Ok(row.map(|row| Baseline {
+                folder: PathBuf::from(row.path),
+                synced_at: row.updated_at,
+                record: row
+                    .freshness
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<Record>(text).ok())
+                    .filter(|record| record.v == 1),
+                snapshot: s(&repository, "snapshot").to_string(),
+                binaries: repository["metadata"]["excluded"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| item["reason"] == "unsupported_binary")
+                    .map(|item| s(item, "path").to_string())
+                    .collect(),
+            }))
+        },
+    )?;
     let Some(baseline) = baseline else {
         return Ok(Check::without(project, State::NotFolder, None));
     };
@@ -430,10 +421,10 @@ fn check_at(
         .as_ref()
         .is_none_or(|record| record.text < FOLDER_TEXT)
     {
-        let (converted, files) =
-            store.authorized_read(&session.workspace, &session.capability, "read", |db, _| {
-                converted_html(db, project)
-            })?;
+        let (converted, files) = store.read_as(
+            &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+            |db, _| converted_html(db, project),
+        )?;
         if !converted.is_empty() {
             check.method = "text";
             check.changed = Some(converted.len());
@@ -465,10 +456,10 @@ fn check_at(
         Some(record) => record.since_ns,
         None => instant_ns(&baseline.synced_at).unwrap_or(0),
     };
-    let heads =
-        store.authorized_read(&session.workspace, &session.capability, "read", |db, _| {
-            crate::store::heads(db, project)
-        })?;
+    let heads = store.read_as(
+        &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+        |db, _| crate::store::heads(db, project),
+    )?;
     check.method = "scan";
     check.record = record;
     check.files = heads.len();
@@ -509,24 +500,15 @@ fn refuse_folder_leading_away(folder: &Path) -> Result<()> {
 /// `am_binary_heads` row names their original), and, when there are some,
 /// how many heads it has.
 fn converted_html(db: &Connection, project: &str) -> Result<(Vec<String>, usize)> {
-    let mut statement = db.prepare(
-        "SELECT b.path FROM am_binary_heads b JOIN repo_heads h ON h.repository_id=b.repository_id AND h.path=b.path AND h.sha256=b.source_sha WHERE b.repository_id=? ORDER BY b.path",
-    )?;
-    let html: Vec<String> = statement
-        .query_map([project], |row| row.get::<_, String>(0))?
-        .collect::<crate::db::Result<Vec<String>>>()?
+    let html: Vec<String> = db
+        .converted_paths(project)?
         .into_iter()
         .filter(|path| crate::documents::html(path))
         .collect();
     if html.is_empty() {
         return Ok((html, 0));
     }
-    let files: i64 = db.query_row(
-        "SELECT count(*) FROM repo_heads WHERE repository_id=?",
-        [project],
-        |row| row.get(0),
-    )?;
-    Ok((html, files as usize))
+    Ok((html, db.head_count(project)? as usize))
 }
 
 /// The files under `folder` (the sync's walk, [`local::folder_entries`]) whose inode changed after
@@ -1912,23 +1894,21 @@ fn folder_project(
     requested: Option<&str>,
 ) -> Result<Option<String>> {
     let cwd = std::env::current_dir().ok();
-    store.authorized_read(&session.workspace, &session.capability, "read", |db, p| {
-        let Some(row) = one(
-            db,
-            "SELECT repository_id FROM repo_folders WHERE workspace_id=? AND folder_key=?",
-            params![p.workspace, crate::folders::folder_key(folder)],
-        )?
-        else {
-            return Ok(None);
-        };
-        let own = s(&row, "repository_id").to_string();
-        if let Some(value) = requested
-            && crate::folders::requested(db, p, value, cwd.as_deref(), true)? != own
-        {
-            return Ok(None);
-        }
-        Ok(crate::graph_projection::repo_readable(db, p, &own)?.then_some(own))
-    })
+    store.read_as(
+        &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+        |db, p| {
+            let Some(own) = db.folder_project(&p.workspace, &crate::folders::folder_key(folder))?
+            else {
+                return Ok(None);
+            };
+            if let Some(value) = requested
+                && crate::folders::requested(db, p, value, cwd.as_deref(), true)? != own
+            {
+                return Ok(None);
+            }
+            Ok(crate::graph_projection::repo_readable(db, p, &own)?.then_some(own))
+        },
+    )
 }
 
 /// After `graphicle setup` wrote its own files into `folder` (canonical):
@@ -1960,10 +1940,10 @@ pub fn absorb_own_writes(
     if changed > check.sample.len() {
         return Ok(false);
     }
-    let heads =
-        store.authorized_read(&session.workspace, &session.capability, "read", |db, _| {
-            crate::store::heads(db, project)
-        })?;
+    let heads = store.read_as(
+        &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+        |db, _| crate::store::heads(db, project),
+    )?;
     for relative in &check.sample {
         if !written.contains(relative) {
             return Ok(false);
@@ -2005,13 +1985,7 @@ fn rebaseline(store: &Store, session: &Session, folder: &Path, check: &Check) ->
         "collect",
         |db, p| {
             // Only while the project still has the snapshot the scan compared.
-            let current: Option<String> = db
-                .query_row(
-                    "SELECT snapshot FROM repo_projects WHERE id=?",
-                    [check.project.as_str()],
-                    |row| row.get(0),
-                )
-                .ok();
+            let current = db.project_snapshot(&check.project).ok().flatten();
             if current.as_deref() == Some(record.snapshot.as_str()) {
                 write_record(db, &p.workspace, folder, &updated)?;
             }
