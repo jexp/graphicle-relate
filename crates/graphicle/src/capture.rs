@@ -31,11 +31,12 @@
 //! Pausing it (`connector.state`) stops capture. Deleting it forgets every
 //! captured turn, but transcripts still on disk are captured again while the
 //! hooks stay installed — `session.forget` is the lasting way to forget.
-use crate::db::{Connection, params};
+use crate::db::Connection;
 use crate::{
     Error, Result, id, now,
-    store::{Store, one, repo, rows, s},
+    store::{Store, repo, s},
 };
+use graphicle_store::capture::{CaptureConnector, CaptureStore};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1074,12 +1075,8 @@ pub(crate) fn document_session_marker(document: &str) -> Option<String> {
 }
 
 /// The repository's agent-sessions connector (`id`, `state`), if any.
-fn find_connector(db: &Connection, repository: &str) -> Result<Option<Value>> {
-    one(
-        db,
-        "SELECT id,state FROM am_connectors WHERE repository_id=? AND kind='jsonl' AND name=? ORDER BY created_at,id LIMIT 1",
-        params![repository, CONNECTOR_NAME],
-    )
+fn find_connector(db: &Connection, repository: &str) -> Result<Option<CaptureConnector>> {
+    Ok(db.capture_connector(repository, CONNECTOR_NAME)?)
 }
 
 impl Store {
@@ -1092,25 +1089,22 @@ impl Store {
         token: &str,
         repository: &str,
     ) -> Result<(String, String)> {
-        self.authorized(workspace, token, "collect", |db, p| {
+        self.write_as(&crate::store::read_scope(workspace, token, "collect"), |db, p| {
             let repository = repo(db, p, repository)?;
             let identifier = s(&repository, "id");
             if let Some(row) = find_connector(db, identifier)? {
-                return Ok((s(&row, "id").to_string(), s(&row, "state").to_string()));
+                return Ok((row.id, row.state));
             }
             if !p.permits("admin") {
                 return Err(Error::denied());
             }
             let created = id();
-            db.execute(
-                "INSERT INTO am_connectors(id,repository_id,name,kind,config,credential_env,state,created_at) VALUES(?,?,?,'jsonl',?,NULL,'active',?)",
-                params![
-                    created,
-                    identifier,
-                    CONNECTOR_NAME,
-                    json!({"acl":{"workspace_readers":false,"credentials":[]}}).to_string(),
-                    now()
-                ],
+            db.add_capture_connector(
+                &created,
+                identifier,
+                CONNECTOR_NAME,
+                &json!({"acl":{"workspace_readers":false,"credentials":[]}}).to_string(),
+                &now(),
             )?;
             Ok((created, "active".to_string()))
         })
@@ -1148,18 +1142,19 @@ impl Store {
         }
         let (connector, state) = self.agent_connector(workspace, token, repository)?;
         let prefix = format!("{}:{}:", client.as_str(), session.session_id);
-        let (stored, blocked): (BTreeMap<String, String>, bool) = self.authorized_read(workspace, token, "collect", |db, _| {
-            let stored = rows(
-                db,
-                "SELECT id,sha256 FROM am_connector_docs WHERE connector_id=? AND substr(id,1,length(?2))=?2",
-                params![connector, prefix],
-            )?
-            .into_iter()
-            .map(|r| (s(&r, "id").to_string(), s(&r, "sha256").to_string()))
-            .collect();
-            let blocked = crate::deletion::forgotten(db, &connector, &session_marker(client, &session.session_id))?;
-            Ok((stored, blocked))
-        })?;
+        let (stored, blocked): (BTreeMap<String, String>, bool) =
+            self.authorized_read(workspace, token, "collect", |db, _| {
+                let stored = db
+                    .documents_under(&connector, &prefix)?
+                    .into_iter()
+                    .collect();
+                let blocked = crate::deletion::forgotten(
+                    db,
+                    &connector,
+                    &session_marker(client, &session.session_id),
+                )?;
+                Ok((stored, blocked))
+            })?;
         let documents = documents(client, session);
         let total = documents.len();
         let applied = documents.iter().fold(Applied::default(), |mut all, d| {
@@ -1240,19 +1235,16 @@ impl Store {
         // including batches prepared before this call. Drain existing turns
         // in bounded receipts after installing that block.
         for round in 0..3 {
-            let ids: Vec<String> = self.authorized(workspace, token, "admin", |db, p| {
+            let ids: Vec<String> = self.write_as(&crate::store::read_scope(workspace, token, "admin"), |db, p| {
                 repo(db, p, &repository)?;
                 if round == 0 {
                     crate::deletion::block(db, &connector, &session_marker(client, session))?;
                 }
-                Ok(rows(
-                    db,
-                    "SELECT id FROM am_connector_docs WHERE connector_id=? AND substr(id,1,length(?2))=?2 ORDER BY id",
-                    params![connector, prefix],
-                )?
-                .iter()
-                .map(|r| s(r, "id").to_string())
-                .collect())
+                Ok(db
+                    .documents_under(&connector, &prefix)?
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect())
             })?;
             if ids.is_empty() {
                 break;
@@ -1285,7 +1277,7 @@ impl Store {
             let Some(connector) = find_connector(db, s(&repository, "id"))? else {
                 return Ok(json!({"sessions":[],"turns":[],"captured":false}));
             };
-            let prefix = format!("connector:{}:", s(&connector, "id"));
+            let prefix = format!("connector:{}:", connector.id);
             let mut turns: Vec<(String, String, usize, String, Value)> = Vec::new();
             for doc in crate::memory::documents(db, &repository, p)? {
                 let Some(document) = s(&doc, "id").strip_prefix(&prefix) else {
@@ -1396,7 +1388,7 @@ impl Store {
                 let connector = find_connector(db, s(&repository, "id"))?;
                 let mut turns: Vec<(String, String, String)> = Vec::new();
                 if let Some(connector) = connector {
-                    let prefix = format!("connector:{}:", s(&connector, "id"));
+                    let prefix = format!("connector:{}:", connector.id);
                     for doc in crate::memory::documents(db, &repository, p)? {
                         if s(&doc, "id").starts_with(&prefix) {
                             turns.push((

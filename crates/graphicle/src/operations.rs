@@ -1,19 +1,19 @@
 //! Project operations shared by the HTTP and stdio surfaces.
-use crate::db::params;
 use crate::{Error, Result, integer, now, string};
 use crate::{
     memory,
-    store::{self, Store, decode, one, repo, rows, s},
+    store::{self, Store, decode, repo, s},
 };
+use graphicle_store::lifecycle::Lifecycle;
 use serde_json::{Value, json};
 
 impl Store {
     pub fn projects(&self, workspace: &str, token: &str) -> Result<Value> {
-        self.authorized_read(workspace, token, "read", |db, p| {
+        self.read_as(&crate::store::read_scope(workspace, token, "read"), |db, p| {
             let mut visible = Vec::new();
             // A PR scratch copy says so; other rows are unchanged.
             let scratch = crate::graph_projection::pr_scratch_projects(db, workspace)?;
-            for mut project in rows(db, "SELECT id,project_key,name,snapshot,generation,created_at,updated_at FROM repo_projects WHERE workspace_id=? ORDER BY updated_at DESC", [workspace])? {
+            for mut project in graphicle_store_sql::project::projects_by_update(db, workspace)? {
                 if crate::graph_projection::repo_readable(db, p, s(&project, "id"))? {
                     if scratch.contains(s(&project, "id")) {
                         project["role"] = json!(crate::graph_projection::PR_SCRATCH);
@@ -47,16 +47,12 @@ impl Store {
         let include_scratch = args["include_scratch"] == true;
         let offset = integer(args, "offset", 0, 100000)?;
         let limit = integer(args, "limit", 100, 500)?.max(1);
-        self.authorized_read(workspace, token, "read", |db, p| {
+        self.read_as(&crate::store::read_scope(workspace, token, "read"), |db, p| {
             let scratch = crate::graph_projection::pr_scratch_projects(db, workspace)?;
             let mut listed = Vec::new();
             let mut total = 0usize;
             let mut recalled = 0usize;
-            for mut project in rows(
-                db,
-                "SELECT id,name,snapshot,created_at,updated_at FROM repo_projects WHERE workspace_id=? ORDER BY created_at,id",
-                [workspace],
-            )? {
+            for mut project in graphicle_store_sql::project::projects_by_creation(db, workspace)? {
                 let id = s(&project, "id").to_string();
                 if !crate::graph_projection::repo_readable(db, p, &id)? {
                     continue;
@@ -92,7 +88,7 @@ impl Store {
         operation: &str,
         args: &Value,
     ) -> Result<Value> {
-        self.authorized_read(workspace,token,"read",|db,p| {
+        self.read_as(&crate::store::read_scope(workspace, token, "read"),|db,p| {
             let repository=repo(db,p,string(args,"repository_id",100)?)?;let identifier=s(&repository,"id");
             match operation {
                 "files"=>{
@@ -108,7 +104,7 @@ impl Store {
                     let known=args["known_at"].as_str().map(graphicle_memory::temporal::instant).transpose().map_err(Error::bad)?;
                     let mut versions=Vec::new();
                     let docs=memory::documents(db,&repository,p)?;
-                    for mut row in rows(db,"SELECT data,created_at FROM repo_memory_revisions WHERE memory_id=? AND memory_namespace IS NOT DISTINCT FROM ? ORDER BY revision",params![memory_id,p.memory_scope().bind()])? {
+                    for mut row in graphicle_store_sql::memory::memory_revisions(db,memory_id,p.memory_scope().bind())? {
                         if known.is_some_and(|at|graphicle_memory::temporal::instant(s(&row,"created_at")).is_ok_and(|t|t>at)){continue;}
                         decode(&mut row,"data")?;let mut memory=row["data"].clone();crate::memory_scope::conceal(&mut memory);decode(&mut memory,"data")?;
                         if memory::accessible(&memory["data"],&docs,&memories){versions.push(memory);}
@@ -122,7 +118,7 @@ impl Store {
                     let docs=memory::documents(db,&repository,p)?;let memories=memory::list_of_scoped(db,&repository,&docs,false,p.memory_scope())?;
                     crate::packs::template(db,&p.workspace,&repository,&docs,&memories,args)
                 },
-                "history"=>Ok(json!({"snapshots":rows(db,"SELECT sha256,metadata,created_at FROM repo_snapshots WHERE repository_id=? ORDER BY created_at DESC LIMIT 100",[identifier])?})),
+                "history"=>Ok(json!({"snapshots":graphicle_store_sql::sync::snapshot_history(db,identifier)?})),
                 _=>Err(Error::bad("Unsupported project read"))
             }
         })
@@ -142,35 +138,34 @@ impl Store {
             "sync.abort" => "collect",
             _ => "approve",
         };
-        let mut result = self.authorized(workspace,token,permission,|db,p| {
+        let (mut result, effects) = self.authorized(workspace,token,permission,|db,p| {
+            let mut effects = Vec::new();
             let repository=repo(db,p,string(args,"repository_id",100)?)?;let identifier=s(&repository,"id");
-            match operation {
-                "sync.abort"=>{let aborted=db.execute("UPDATE repo_syncs SET state='aborted' WHERE repository_id=? AND id=? AND state IN ('pending','preparing')",params![identifier,string(args,"sync_id",100)?])? > 0;Ok(json!({"aborted":aborted}))},
+            let result = match operation {
+                "sync.abort"=>{let aborted=graphicle_store_sql::sync::abort(db,identifier,string(args,"sync_id",100)?)? > 0;Ok(json!({"aborted":aborted}))},
                 "learning.refresh.propose"=>memory::propose_refresh(db,&repository,p,args),
                 "memory.state"=>{
                     let memories=memory::list(db,&repository,p,true)?;let old=memories.iter().find(|m|m["id"]==args["memory_id"]).ok_or_else(||Error::bad("Memory unavailable"))?;
                     if args["state"]!="retired"{return Err(Error::bad("Use draft review to approve a memory"));}
                     let data=old["data"].clone();let result=memory::save_scoped(db,identifier,p.memory_scope(),Some(s(old,"id")),args["expected_revision"].as_i64(),s(old,"kind"),s(old,"title"),s(old,"body"),"retired",&data)?;
-                    db.execute("UPDATE am_claims SET state='retired',updated_at=? WHERE repository_id=? AND memory_id=? AND memory_namespace IS NOT DISTINCT FROM ?",params![now(),identifier,s(old,"id"),p.memory_scope().bind()])?;Ok(result)
+                    graphicle_store_sql::claims::retire_memory_claims(db,identifier,s(old,"id"),p.memory_scope().bind(),&now())?;Ok(result)
                 },
                 "memory.delete"=>{
                     let memories=memory::list(db,&repository,p,true)?;let memory_id=string(args,"memory_id",100)?;
                     if !memories.iter().any(|m|s(m,"id")==memory_id){return Err(Error::bad("Memory unavailable"));}
                     // The memory, its dependents and everything naming them go in one transaction, with a hash-chained receipt.
-                    let (deleted,counts)=crate::deletion::delete_memories(db,&p.workspace,identifier,&memories,memory_id,p.memory_scope())?;
-                    // Shared memory never feeds a private namespace (`SHARED_FALLBACK_ENABLED`
-                    // is false), and a namespace's memory feeds only its own answers:
-                    // clear only the caller's scope so deleting shared or private memory
-                    // never wipes another namespace's jobs, vectors or caches.
-                    if p.memory_scope().is_shared() {
-                        purge_shared_cache(db,identifier,p.memory_scope())?;
-                    } else {
-                        purge_namespace_cache(db,identifier,p.memory_scope())?;
-                    }
-                    let keys:Vec<String>=deleted.iter().cloned().collect();
-                    let remaining=crate::deletion::memory_rows(db,identifier,&keys)?;
-                    let receipt=crate::deletion::rows_receipt(db,p,identifier,"memory.delete","memories",json!({"rule":"memory_with_dependent_notes_and_historical_versions"}),counts,&keys,remaining,true)?;
-                    Ok(json!({"deleted":deleted.len(),"transitive":true,"receipt":receipt}))
+                    let links:Vec<graphicle_store::lifecycle::MemoryLink>=memories.iter().map(|m|graphicle_store::lifecycle::MemoryLink{
+                        id:s(m,"id").to_string(),
+                        notes:m["data"]["notes"].as_object().map(|notes|notes.keys().cloned().collect()).unwrap_or_default(),
+                        historical_target:m["data"]["historical_target"]["memory_id"].as_str().map(str::to_string),
+                    }).collect();
+                    let retained=crate::deletion::retained(db)?;
+                    let history=crate::deletion::history(db)?;
+                    let outcome=db.delete_memories(&crate::deletion::gscope(p,Some(identifier)),identifier,memory_id,&links,&retained,&history).map_err(Error::from)?;
+                    effects.extend(outcome.effects);
+                    let report=outcome.value;
+                    let receipt:Value=serde_json::from_str(&report.receipt.detail).map_err(Error::bad)?;
+                    Ok(json!({"deleted":report.deleted.len(),"transitive":true,"receipt":receipt}))
                 },
                 // An agent's proposal is always a draft citing exact quotes of
                 // current sources; approval is a separate `learning.review`.
@@ -199,9 +194,9 @@ impl Store {
                     if !named.is_empty() { proposal["symbols"]=json!(named); }
                     let fingerprint=crate::digest(&proposal);
                     // Replays compare the whole proposal; a key names one proposal only.
-                    if let Some(old)=one(db,"SELECT id,state,json_extract(data,'$.proposal.digest') AS digest FROM repo_memories WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? AND json_extract(data,'$.proposal.idempotency_key')=?",params![identifier,p.memory_scope().bind(),key])?{
+                    if let Some(old)=graphicle_store_sql::memory::proposal_by_key(db,identifier,p.memory_scope().bind(),key)?{
                         if old["digest"]!=json!(fingerprint){return Err(Error::conflict("Idempotency key already refers to a different proposal"));}
-                        return Ok(json!({"memory_id":old["id"],"state":old["state"],"replayed":true}));
+                        return Ok((json!({"memory_id":old["id"],"state":old["state"],"replayed":true}),effects));
                     }
                     // Every quote must appear in a source the caller can read now.
                     let docs=memory::documents(db,&repository,p)?;
@@ -251,120 +246,16 @@ impl Store {
                     crate::packs::import_scoped(db,identifier,&docs,values,p.memory_scope())
                 },
                 _=>Err(Error::bad("Unsupported project mutation"))
-            }
+            }?;
+            Ok((result, effects))
         })?;
+        crate::effects::run(self, graphicle_store::Outcome::new((), effects));
         if result.get("receipt").is_some() {
             // After commit, flush the deleted pages' old images out of the WAL.
             result["storage"] = crate::deletion::checkpoint(self)?;
         }
         Ok(result)
     }
-}
-pub fn purge_derived_cache(db: &crate::db::Connection, repository: &str) -> Result<()> {
-    // Detach model-call metering records before deleting jobs so `ON DELETE
-    // CASCADE` does not erase billable token-usage history.
-    db.execute(
-        "UPDATE am_model_calls SET job_id=NULL WHERE repository_id=?",
-        [repository],
-    )?;
-    for table in [
-        "am_model_cache",
-        "am_query_cache",
-        "am_vectors",
-        "am_document_reads",
-        "am_preparation_steps",
-        "am_reports",
-        "am_communities",
-    ] {
-        db.execute(
-            &format!("DELETE FROM {table} WHERE repository_id=?"),
-            [repository],
-        )?;
-    }
-    db.execute("DELETE FROM am_jobs WHERE repository_id=?", [repository])?;
-    store::invalidate(db, repository)
-}
-/// The shared-scope counterpart of [`purge_namespace_cache`]: clears shared
-/// caches, vectors, reads, jobs and shared report/community derivations for
-/// `repository` without touching any private namespace's rows, while keeping
-/// `am_model_calls` token-usage records intact.
-fn purge_shared_cache(
-    db: &crate::db::Connection,
-    repository: &str,
-    scope: &crate::memory_scope::MemoryScope,
-) -> Result<()> {
-    let bind = scope.bind();
-    db.execute(
-        "UPDATE am_model_calls SET job_id=NULL WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-        params![repository, bind],
-    )?;
-    db.execute(
-        "DELETE FROM am_model_cache WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-        params![repository, bind],
-    )?;
-    db.execute(
-        "DELETE FROM am_query_cache WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-        params![repository, bind],
-    )?;
-    db.execute(
-        "DELETE FROM am_vectors WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-        params![repository, bind],
-    )?;
-    db.execute(
-        "DELETE FROM am_document_reads WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-        params![repository, bind],
-    )?;
-    db.execute(
-        "DELETE FROM am_jobs WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-        params![repository, bind],
-    )?;
-    db.execute(
-        "DELETE FROM am_preparation_steps WHERE repository_id=?",
-        [repository],
-    )?;
-    db.execute("DELETE FROM am_reports WHERE repository_id=?", [repository])?;
-    db.execute(
-        "DELETE FROM am_communities WHERE repository_id=?",
-        [repository],
-    )?;
-    crate::projection::enqueue(db, repository, "source_or_permission_state_changed")?;
-    graphicle_memory::cache::clear(repository).map_err(crate::Error::bad)
-}
-/// The cached answers, reads and jobs of one namespace in `repository`: what
-/// a namespaced credential's memory change makes stale, as
-/// [`purge_shared_cache`] is for shared memory. A job's result may quote the
-/// memory, so the namespace's jobs go too, after detaching `am_model_calls` so
-/// deleting a memory never erases token-usage metering records. The rest of
-/// [`store::invalidate`], without its project-wide `am_query_cache` delete:
-/// another namespace's cached query vectors are not this one's.
-pub fn purge_namespace_cache(
-    db: &crate::db::Connection,
-    repository: &str,
-    scope: &crate::memory_scope::MemoryScope,
-) -> Result<()> {
-    let bind = scope.bind();
-    db.execute(
-        "UPDATE am_model_calls SET job_id=NULL WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-        params![repository, bind],
-    )?;
-    db.execute(
-        "DELETE FROM am_model_cache WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-        params![repository, bind],
-    )?;
-    db.execute(
-        "DELETE FROM am_query_cache WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-        params![repository, bind],
-    )?;
-    db.execute(
-        "DELETE FROM am_document_reads WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-        params![repository, bind],
-    )?;
-    db.execute(
-        "DELETE FROM am_jobs WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-        params![repository, bind],
-    )?;
-    crate::projection::enqueue(db, repository, "source_or_permission_state_changed")?;
-    graphicle_memory::cache::clear(repository).map_err(crate::Error::bad)
 }
 pub fn redact(value: &str) -> String {
     use std::sync::OnceLock;

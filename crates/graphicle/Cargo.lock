@@ -1489,12 +1489,13 @@ dependencies = [
  "aes-gcm",
  "axum",
  "base64 0.22.1",
- "bytes",
  "calamine",
  "chrono",
  "clap",
  "graphicle",
  "graphicle-memory",
+ "graphicle-store",
+ "graphicle-store-sql",
  "html2text",
  "ignore",
  "jsonschema",
@@ -1502,17 +1503,13 @@ dependencies = [
  "mimalloc",
  "ort",
  "pdf-extract",
- "postgres",
  "quick-xml 0.41.0",
- "r2d2",
  "rand 0.8.8",
  "redis",
  "regex",
  "reqwest",
  "ring",
  "rusqlite",
- "rustls",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "sha1",
@@ -1521,12 +1518,40 @@ dependencies = [
  "tempfile",
  "tokenizers",
  "tokio",
- "tokio-rustls",
  "tower",
  "url",
  "uuid",
  "winresource",
  "zip",
+]
+
+[[package]]
+name = "graphicle-store"
+version = "0.1.27"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "graphicle-store-sql"
+version = "0.1.27"
+dependencies = [
+ "bytes",
+ "chrono",
+ "graphicle-store",
+ "postgres",
+ "r2d2",
+ "regex",
+ "rusqlite",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "uuid",
 ]
 
 [[package]]

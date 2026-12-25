@@ -83,7 +83,7 @@ pub const DEFAULT_BUSY: Duration = Duration::from_secs(10);
 // ---------------------------------------------------------------------------
 // Errors
 
-/// A database error. Its text is what [`crate::Error`] reports after
+/// A database error. Its text is what the runtime's `Error` reports after
 /// "Storage operation failed: ".
 #[derive(Debug)]
 pub enum Error {
@@ -119,7 +119,7 @@ impl fmt::Display for Error {
             Error::InvalidColumn(name) => write!(f, "Invalid column: {name}"),
             Error::ToSqlConversionFailure(message) => write!(f, "Invalid parameter: {message}"),
             // Lock waits keep SQLite's words, which callers and tests match
-            // (`crate::jobs::busy`).
+            // (the runtime's `jobs::busy`).
             Error::Server { code, message } if is_busy_code(code) => {
                 write!(f, "database is locked ({message})")
             }
@@ -177,6 +177,12 @@ impl From<rusqlite::Error> for Error {
                 message: other.to_string(),
             },
         }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Error::Other(format!("Local I/O failed: {error}"))
     }
 }
 
@@ -1281,7 +1287,7 @@ pub fn pass_read_only(command: &mut std::process::Command, on: bool) {
 /// A SQLite `file:` URI that opens `path` read-only and immutable: SQLite
 /// then reads the file as it is, creates no `-shm` or `-wal` file and takes
 /// no locks, so nothing beside the store changes (and a store on read-only
-/// media opens). [`crate::store::Store`] refuses a store whose log still
+/// media opens). The runtime's `Store` refuses a store whose log still
 /// holds commits, which an immutable read would not see.
 fn read_only_uri(path: &Path) -> String {
     let mut uri = String::from("file:");
@@ -2174,7 +2180,7 @@ impl Database {
                 }
                 // GRAPHICLE_DATABASE_URL asks for PostgreSQL and the folder
                 // has only a SQLite store: refused until it is imported, by
-                // read-only opens too ([`crate::store::Store::existing`],
+                // read-only opens too (the runtime's `Store::existing`,
                 // [`open_existing`]), as `Store::open` refuses it.
                 if postgres_configured() {
                     return Err(Error::Other(format!(
@@ -2331,7 +2337,7 @@ impl Database {
                     // the file, so a file that is a link is still refused.
                     let resolved = match path.file_name() {
                         Some(name) => {
-                            use crate::platform::CanonicalExt;
+                            use crate::paths::CanonicalExt;
                             path.parent()
                                 .filter(|parent| !parent.as_os_str().is_empty())
                                 .unwrap_or_else(|| Path::new("."))
@@ -2443,7 +2449,7 @@ fn key_of(purpose: &str, schema: &str) -> i64 {
 /// replace the store; a process that is stopped loses it with its
 /// connection.
 pub struct CopyLock {
-    /// In a mutex so that a [`crate::store::Store`] holding it can be
+    /// In a mutex so that a runtime `Store` holding it can be
     /// shared between threads.
     client: Mutex<Option<postgres::Client>>,
     key: i64,

@@ -12,13 +12,14 @@
 //! take the full path ([`ineligible`]), as does a project whose index is
 //! missing or lacks more than [`MAX_MISSING`] of its current files.
 use crate::code_graph_arm;
-use crate::db::{Connection, params};
+use crate::db::Connection;
 use crate::memory_scope::MemoryScope;
 use crate::passage_index::{self, Index};
 use crate::query::{self, Indexed, Lift, LiftScoring, Passages, Snapshot};
 use crate::store::{Principal, s};
 use crate::{Error, Result, digest, memory, string};
 use graphicle_memory::{cache, retrieval, stem::Stemmer};
+use graphicle_store::symbols::{RetrievalFacts, SymbolIndex};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -246,12 +247,8 @@ fn memory_sources(
 ) -> Result<BTreeSet<String>> {
     let namespace = scope.bind();
     let mut wanted = BTreeSet::new();
-    for row in crate::store::rows(
-        db,
-        "SELECT data FROM repo_memories WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-        crate::params![repository, namespace],
-    )? {
-        let data: Value = serde_json::from_str(s(&row, "data")).unwrap_or(Value::Null);
+    for raw in db.memory_data(repository, namespace)? {
+        let data: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
         for field in ["dependencies", "evidence_links", "native_sources"] {
             for key in data[field].as_object().into_iter().flat_map(|m| m.keys()) {
                 if field == "dependencies" {
@@ -333,11 +330,7 @@ pub fn packet(
     }
     let id = s(repository, "id");
     // A project with reviewed memory walks its graph over every passage.
-    let reviewed: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM repo_memories WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? AND state='reviewed')",
-        crate::params![id,p.memory_scope().bind()],
-        |r| r.get(0),
-    )?;
+    let reviewed = db.has_reviewed_memory(id, p.memory_scope().bind())?;
     if reviewed && args["graph_retrieval"] != false && args["memory_retrieval"] != false {
         return Ok(None);
     }
@@ -867,11 +860,7 @@ pub fn ready(db: &Connection, repository: &str, scope: &MemoryScope) -> Result<b
     if !coverage.exists() || coverage.missing.len() > MAX_MISSING {
         return Ok(false);
     }
-    let reviewed: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM repo_memories WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? AND state='reviewed')",
-        params![repository, scope.bind()],
-        |r| r.get(0),
-    )?;
+    let reviewed = db.has_reviewed_memory(repository, scope.bind())?;
     if reviewed {
         return Ok(false);
     }
@@ -907,19 +896,11 @@ pub enum HookRoute {
 /// reviewed memory in that scope in full ([`HookRoute::Memory`]), and a
 /// larger one in full when it is [`ready`], else for the quick packet.
 pub fn hook_route(db: &Connection, repository: &str, scope: &MemoryScope) -> Result<HookRoute> {
-    let files: i64 = db.query_row(
-        "SELECT count(*) FROM repo_heads WHERE repository_id=?",
-        [repository],
-        |r| r.get(0),
-    )?;
-    if (files as usize) < SMALL_PROJECT_FILES {
+    let files = db.head_file_count(repository)?;
+    if files < SMALL_PROJECT_FILES {
         return Ok(HookRoute::Full);
     }
-    let reviewed: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM repo_memories WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? AND state='reviewed')",
-        params![repository, scope.bind()],
-        |r| r.get(0),
-    )?;
+    let reviewed = db.has_reviewed_memory(repository, scope.bind())?;
     if reviewed {
         return Ok(HookRoute::Memory);
     }
@@ -941,11 +922,7 @@ pub fn readiness(db: &Connection, repository: &str, scope: &MemoryScope) -> Resu
     let heads = crate::store::heads(db, repository)?;
     let coverage = passage_index::coverage(db, repository, &heads)?;
     let files = heads.len();
-    let reviewed: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM repo_memories WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? AND state='reviewed')",
-        params![repository, scope.bind()],
-        |r| r.get(0),
-    )?;
+    let reviewed = db.has_reviewed_memory(repository, scope.bind())?;
     // The code graph and the query file of the episode `context` reads.
     let episode = crate::query_graph::read_episode(db, repository)?;
     let graph_saved = episode
@@ -1059,22 +1036,19 @@ pub fn graph_only_packet(
     // Definitions: dotted symbol names that end with a name's segments.
     let mut files: Vec<String> = Vec::new();
     if !named.names.is_empty() {
-        let symbols: Vec<(String, String)> = crate::store::rows(
-            db,
-            "SELECT relpath,qualified_name FROM gf_symbol_heads WHERE repository_id=?",
-            [id],
-        )?
-        .iter()
-        .map(|row| {
-            (
-                s(row, "relpath").to_string(),
-                s(row, "qualified_name")
-                    .replace("::", ".")
-                    .replace(['#'], ".")
-                    .replace("->", "."),
-            )
-        })
-        .collect();
+        let symbols: Vec<(String, String)> = db
+            .symbol_names(id)?
+            .into_iter()
+            .map(|(relpath, qualified)| {
+                (
+                    relpath,
+                    qualified
+                        .replace("::", ".")
+                        .replace(['#'], ".")
+                        .replace("->", "."),
+                )
+            })
+            .collect();
         for name in &named.names {
             let dotted = name
                 .replace("::", ".")

@@ -36,14 +36,13 @@
 //! occurrences written before their file's symbols were projected, pinned to
 //! their symbols by the next projection of that content ([`pin_pending`]).
 //! Pins go with their memory; the other tables with their project.
-use crate::db::{Connection, params};
-use crate::{
-    Error, Result, graph_projection, now,
-    store::{rows, s},
-    string,
-};
+use crate::db::Connection;
+use crate::{Error, Result, graph_projection, store::s, string};
 use graphicle::graph::Graph;
 use graphicle_memory::graph::{identity::LogicalIdentity, span};
+use graphicle_store::symbols::{
+    PendingPin, PinOutcome, QuoteSpan, ShiftProbe, SymbolHead, SymbolIndex,
+};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -103,71 +102,104 @@ impl Live {
     pub fn range(&self, starts: &[usize], len: usize) -> std::ops::Range<usize> {
         span::byte_range(starts, len, Some(self.line_start), self.line_next)
     }
-    fn tail(&self) -> &str {
-        tail(&self.identity.qualified_name)
+}
+
+impl From<SymbolHead> for Live {
+    fn from(row: SymbolHead) -> Self {
+        Self {
+            stable_id: row.stable_id,
+            revision: row.revision,
+            identity: LogicalIdentity {
+                relpath: row.relpath,
+                qualified_name: row.qualified_name,
+                kind: row.kind,
+                ordinal: row.ordinal,
+            },
+            node_id: row.node_id,
+            line_start: row.line_start,
+            line_next: row.line_next,
+            sha256: row.sha256,
+        }
     }
 }
 
-fn tail(qualified: &str) -> &str {
-    qualified.rsplit('.').next().unwrap_or(qualified)
+impl From<&Live> for SymbolHead {
+    fn from(row: &Live) -> Self {
+        Self {
+            stable_id: row.stable_id.clone(),
+            revision: row.revision.clone(),
+            relpath: row.identity.relpath.clone(),
+            qualified_name: row.identity.qualified_name.clone(),
+            kind: row.identity.kind.clone(),
+            ordinal: row.identity.ordinal,
+            node_id: row.node_id.clone(),
+            line_start: row.line_start,
+            line_next: row.line_next,
+            sha256: row.sha256.clone(),
+        }
+    }
 }
 
-const COLUMNS: &str =
-    "stable_id,revision,relpath,qualified_name,kind,ordinal,node_id,line_start,line_next,sha256";
-
-fn select(db: &Connection, filter: &str, arguments: impl crate::db::Params) -> Result<Vec<Live>> {
-    let mut statement = db.prepare_cached(&format!(
-        "SELECT {COLUMNS} FROM gf_symbol_heads WHERE {filter}"
-    ))?;
-    let found = statement.query_map(arguments, |row| {
-        Ok(Live {
-            stable_id: row.get(0)?,
-            revision: row.get(1)?,
-            identity: LogicalIdentity {
-                relpath: row.get(2)?,
-                qualified_name: row.get(3)?,
-                kind: row.get(4)?,
-                ordinal: row.get::<_, i64>(5)?.max(0) as usize,
-            },
-            node_id: row.get(6)?,
-            line_start: row.get::<_, i64>(7)?.max(1) as usize,
-            line_next: row.get::<_, Option<i64>>(8)?.map(|n| n.max(1) as usize),
-            sha256: row.get(9)?,
-        })
-    })?;
-    Ok(found.collect::<crate::db::Result<Vec<_>>>()?)
+fn lives(rows: Vec<SymbolHead>) -> Vec<Live> {
+    rows.into_iter().map(Live::from).collect()
 }
 
 /// The live code symbols with these `stable_id`s.
 pub fn by_ids(db: &Connection, repository: &str, ids: &BTreeSet<String>) -> Result<Vec<Live>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    select(
-        db,
-        "repository_id=?1 AND stable_id IN (SELECT value FROM json_each(?2))",
-        params![repository, json!(ids).to_string()],
-    )
+    Ok(lives(db.heads_by_ids(repository, ids)?))
 }
 
 /// The live code symbols of one file (`relpath`), by the indexed file column.
 pub fn in_file(db: &Connection, repository: &str, relpath: &str) -> Result<Vec<Live>> {
-    select(
-        db,
-        "repository_id=?1 AND relpath=?2",
-        params![repository, relpath],
-    )
+    let files = BTreeSet::from([relpath.to_string()]);
+    Ok(lives(db.heads_in_files(repository, &files)?))
+}
+
+/// Live symbols read once for a set of ids and files.
+#[derive(Default)]
+struct Heads {
+    by_id: HashMap<String, Live>,
+    by_file: HashMap<String, Vec<Live>>,
+}
+
+impl Heads {
+    fn read(
+        db: &Connection,
+        repository: &str,
+        ids: &BTreeSet<String>,
+        files: &BTreeSet<String>,
+    ) -> Result<Self> {
+        let mut heads = Self {
+            by_id: by_ids(db, repository, ids)?
+                .into_iter()
+                .map(|row| (row.stable_id.clone(), row))
+                .collect(),
+            by_file: HashMap::new(),
+        };
+        for row in db.heads_in_files(repository, files)? {
+            heads
+                .by_file
+                .entry(row.relpath.clone())
+                .or_default()
+                .push(Live::from(row));
+        }
+        Ok(heads)
+    }
+
+    fn named(&self, relpath: &str, qualified_name: &str) -> Vec<Live> {
+        self.by_file
+            .get(relpath)
+            .into_iter()
+            .flatten()
+            .filter(|row| row.identity.qualified_name == qualified_name)
+            .cloned()
+            .collect()
+    }
 }
 
 /// The head set (episode) `gf_symbol_heads` describes, if any.
 pub fn table_episode(db: &Connection, repository: &str) -> Result<Option<String>> {
-    Ok(rows(
-        db,
-        "SELECT episode FROM gf_symbol_state WHERE repository_id=?",
-        [repository],
-    )?
-    .first()
-    .map(|row| s(row, "episode").to_string()))
+    Ok(db.heads_episode(repository)?)
 }
 
 fn attr(attributes: &impl graphicle::record::Properties, key: &str) -> Option<String> {
@@ -183,9 +215,6 @@ fn relpath(attributes: &impl graphicle::record::Properties) -> Option<String> {
         .map(|p| p.replace('\\', "/"))
 }
 
-/// The code symbols of `graph` (restricted to the files in `owners`), with
-/// each file's sha256 from `heads`. The slice ends where `identity` ends it:
-/// at the next start line of any node of the file other than the file node.
 fn rows_of(
     graph: &Graph,
     heads: &BTreeMap<String, String>,
@@ -295,7 +324,7 @@ pub fn ensure(db: &Connection, repository: &str, episode: &str) -> Result<bool> 
     {
         return Ok(false);
     }
-    savepoint(db, || {
+    db.in_symbol_savepoint(|| {
         let handle = graph_projection::resident(db, repository, episode)?;
         let graph: &Graph = &handle;
         replace(db, repository, episode, rows_of(graph, &heads, None), None)
@@ -309,20 +338,6 @@ pub fn ensure_current(db: &Connection, repository: &str) -> Result<bool> {
     ensure(db, repository, &episode)
 }
 
-fn savepoint<T>(db: &Connection, work: impl FnOnce() -> Result<T>) -> Result<T> {
-    db.execute_batch("SAVEPOINT graphicle_symbols")?;
-    match work() {
-        Ok(value) => {
-            db.execute_batch("RELEASE graphicle_symbols")?;
-            Ok(value)
-        }
-        Err(error) => {
-            let _ = db.execute_batch("ROLLBACK TO graphicle_symbols; RELEASE graphicle_symbols");
-            Err(error)
-        }
-    }
-}
-
 /// Replace the rows of `owners` (all rows when `None`) with `new`, record
 /// the exact moves between the old and new rows, and mark the table as
 /// describing `episode`.
@@ -333,125 +348,9 @@ fn replace(
     new: Vec<Live>,
     owners: Option<&BTreeSet<String>>,
 ) -> Result<()> {
-    let old = match owners {
-        Some(owners) => {
-            let owners = json!(owners).to_string();
-            let old = select(
-                db,
-                "repository_id=?1 AND relpath IN (SELECT value FROM json_each(?2))",
-                params![repository, owners],
-            )?;
-            db.execute(
-                "DELETE FROM gf_symbol_heads WHERE repository_id=?1 AND relpath IN (SELECT value FROM json_each(?2))",
-                params![repository, owners],
-            )?;
-            old
-        }
-        None => {
-            let old = select(db, "repository_id=?1", params![repository])?;
-            db.execute(
-                "DELETE FROM gf_symbol_heads WHERE repository_id=?",
-                [repository],
-            )?;
-            old
-        }
-    };
-    {
-        // In multi-row statements. One statement may not update a row twice,
-        // so a stable id listed twice is written once, at its first place,
-        // with its last row (what the row-at-a-time upsert left).
-        let mut last: HashMap<&str, usize> = HashMap::new();
-        for (at, row) in new.iter().enumerate() {
-            last.insert(row.stable_id.as_str(), at);
-        }
-        let mut insert = db.batch(
-            "INSERT INTO gf_symbol_heads(repository_id,stable_id,revision,relpath,qualified_name,kind,ordinal,node_id,line_start,line_next,sha256) VALUES",
-            11,
-            " ON CONFLICT(repository_id,stable_id) DO UPDATE SET revision=excluded.revision,relpath=excluded.relpath,qualified_name=excluded.qualified_name,kind=excluded.kind,ordinal=excluded.ordinal,node_id=excluded.node_id,line_start=excluded.line_start,line_next=excluded.line_next,sha256=excluded.sha256",
-        );
-        let mut written: HashSet<&str> = HashSet::new();
-        for row in &new {
-            if !written.insert(row.stable_id.as_str()) {
-                continue;
-            }
-            let row = &new[last[row.stable_id.as_str()]];
-            insert.push(params![
-                repository,
-                row.stable_id,
-                row.revision,
-                row.identity.relpath,
-                row.identity.qualified_name,
-                row.identity.kind,
-                row.identity.ordinal as i64,
-                row.node_id,
-                row.line_start as i64,
-                row.line_next.map(|n| n as i64),
-                row.sha256
-            ])?;
-        }
-        insert.flush()?;
-    }
-    record_moves(db, repository, episode, &old, &new)?;
-    db.execute(
-        "INSERT INTO gf_symbol_state(repository_id,episode,updated_at) VALUES(?,?,?) ON CONFLICT(repository_id) DO UPDATE SET episode=excluded.episode,updated_at=excluded.updated_at",
-        params![repository, episode, now()],
-    )?;
+    let new: Vec<SymbolHead> = new.iter().map(SymbolHead::from).collect();
+    db.replace_heads(repository, episode, &new, owners)?;
     pin_pending(db, repository)?;
-    Ok(())
-}
-
-/// Exact moves: a symbol that left the table and one that entered it
-/// with the same revision, kind and name tail, when exactly one of each
-/// shares that key. A moved-from id that is live again loses its move.
-fn record_moves(
-    db: &Connection,
-    repository: &str,
-    episode: &str,
-    old: &[Live],
-    new: &[Live],
-) -> Result<()> {
-    let old_ids: HashSet<&str> = old.iter().map(|r| r.stable_id.as_str()).collect();
-    let new_ids: HashSet<&str> = new.iter().map(|r| r.stable_id.as_str()).collect();
-    type Key<'a> = (&'a str, &'a str, &'a str);
-    let mut left: HashMap<Key<'_>, Vec<&Live>> = HashMap::new();
-    for row in old
-        .iter()
-        .filter(|r| !new_ids.contains(r.stable_id.as_str()))
-    {
-        left.entry((&row.revision, &row.identity.kind, row.tail()))
-            .or_default()
-            .push(row);
-    }
-    let mut arrived: HashMap<Key<'_>, Vec<&Live>> = HashMap::new();
-    for row in new
-        .iter()
-        .filter(|r| !old_ids.contains(r.stable_id.as_str()))
-    {
-        arrived
-            .entry((&row.revision, &row.identity.kind, row.tail()))
-            .or_default()
-            .push(row);
-    }
-    let stamp = now();
-    let mut insert = db.prepare_cached(
-        "INSERT INTO gf_symbol_moves(repository_id,from_stable_id,to_stable_id,revision,episode,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(repository_id,from_stable_id) DO UPDATE SET to_stable_id=excluded.to_stable_id,revision=excluded.revision,episode=excluded.episode,created_at=excluded.created_at",
-    )?;
-    for (key, from) in &left {
-        if let (1, Some(to)) = (from.len(), arrived.get(key).filter(|to| to.len() == 1)) {
-            insert.execute(params![
-                repository,
-                from[0].stable_id,
-                to[0].stable_id,
-                from[0].revision,
-                episode,
-                stamp
-            ])?;
-        }
-    }
-    db.execute(
-        "DELETE FROM gf_symbol_moves WHERE repository_id=?1 AND from_stable_id IN (SELECT stable_id FROM gf_symbol_heads WHERE repository_id=?1)",
-        [repository],
-    )?;
     Ok(())
 }
 
@@ -577,11 +476,19 @@ fn describe(
     path: &str,
     sha: &str,
 ) -> Result<Option<Vec<Live>>> {
-    let rows = select(
-        db,
-        "repository_id=?1 AND relpath=?2",
-        params![repository, path],
-    )?;
+    let rows = in_file(db, repository, path)?;
+    describe_rows(db, repository, episode, manifest, rows, path, sha)
+}
+
+fn describe_rows(
+    db: &Connection,
+    repository: &str,
+    episode: Option<&str>,
+    manifest: &mut Option<Option<BTreeMap<String, String>>>,
+    rows: Vec<Live>,
+    path: &str,
+    sha: &str,
+) -> Result<Option<Vec<Live>>> {
     if let Some(first) = rows.first() {
         return Ok((first.sha256 == sha).then_some(rows));
     }
@@ -790,6 +697,17 @@ pub fn name(
         return Err(Error::bad(format!("Name at most {MAX_NAMED} symbols")));
     }
     let resolver = Resolver::new(db, repository)?;
+    let named_ids: BTreeSet<String> = items
+        .iter()
+        .filter_map(|item| item["stable_id"].as_str())
+        .map(str::to_string)
+        .collect();
+    let named_files: BTreeSet<String> = items
+        .iter()
+        .filter_map(|item| item["path"].as_str())
+        .map(str::to_string)
+        .collect();
+    let heads = Heads::read(db, repository, &named_ids, &named_files)?;
     for item in items {
         if !item.is_object() {
             return Err(Error::bad(
@@ -798,19 +716,11 @@ pub fn name(
         }
         let candidates = if item.get("stable_id").is_some_and(|v| !v.is_null()) {
             let id = string(item, "stable_id", 128)?;
-            select(
-                db,
-                "repository_id=?1 AND stable_id=?2",
-                params![repository, id],
-            )?
+            heads.by_id.get(id).cloned().into_iter().collect()
         } else {
             let path = string(item, "path", 1500)?;
             let qualified = string(item, "qualified_name", 4000)?;
-            let mut rows = select(
-                db,
-                "repository_id=?1 AND relpath=?2 AND qualified_name=?3",
-                params![repository, path, qualified],
-            )?;
+            let mut rows = heads.named(path, qualified);
             if let Some(kind) = item["kind"].as_str() {
                 rows.retain(|r| r.identity.kind == kind);
             }
@@ -972,25 +882,19 @@ pub fn carry(data: &mut Value, old: &Value, paths: &BTreeSet<String>) {
 /// After `memory::save` wrote a revision: queue its pending quote
 /// occurrences for pinning, and pin what can be pinned now.
 pub fn record_pins(db: &Connection, repository: &str, memory: &str, data: &Value) -> Result<()> {
-    let pending: Vec<&Value> = entries(data).filter(|e| e["state"] == "pending").collect();
+    let pending: Vec<QuoteSpan> = entries(data)
+        .filter(|e| e["state"] == "pending")
+        .map(|entry| QuoteSpan {
+            relpath: s(entry, "relpath").to_string(),
+            sha256: s(entry, "sha256").to_string(),
+            byte_start: entry["byte_start"].as_u64().unwrap_or(0) as usize,
+            byte_end: entry["byte_end"].as_u64().unwrap_or(0) as usize,
+        })
+        .collect();
     if pending.is_empty() {
         return Ok(());
     }
-    let stamp = now();
-    for entry in pending {
-        db.execute(
-            "INSERT INTO gf_symbol_pins(repository_id,memory_id,relpath,sha256,byte_start,byte_end,state,created_at) VALUES(?,?,?,?,?,?,'pending',?) ON CONFLICT DO NOTHING",
-            params![
-                repository,
-                memory,
-                s(entry, "relpath"),
-                s(entry, "sha256"),
-                entry["byte_start"].as_i64(),
-                entry["byte_end"].as_i64(),
-                stamp
-            ],
-        )?;
-    }
+    db.queue_pins(repository, memory, &pending)?;
     pin_pending(db, repository)?;
     Ok(())
 }
@@ -1001,84 +905,67 @@ pub fn record_pins(db: &Connection, repository: &str, memory: &str, data: &Value
 /// change of the table (in the projection's own transaction) and after a
 /// memory with pending quotes is saved.
 pub fn pin_pending(db: &Connection, repository: &str) -> Result<usize> {
-    let pending = rows(
-        db,
-        "SELECT memory_id,relpath,sha256,byte_start,byte_end FROM gf_symbol_pins WHERE repository_id=? AND state='pending'",
-        [repository],
-    )?;
+    let pending = db.pending_pins(repository)?;
     if pending.is_empty() {
         return Ok(0);
     }
     let episode = table_episode(db, repository)?;
     let mut manifest = None;
-    // (path, sha256) → the content there and its live rows, when described.
-    type Described = Option<(String, Vec<Live>)>;
-    let mut files: HashMap<(String, String), Described> = HashMap::new();
-    let stamp = now();
-    let mut pinned = 0;
-    let update = "UPDATE gf_symbol_pins SET state='pinned',covered=?7,symbols=?8,episode=?9,pinned_at=?10 WHERE repository_id=?1 AND memory_id=?2 AND relpath=?3 AND sha256=?4 AND byte_start=?5 AND byte_end=?6 AND state='pending'";
-    for row in &pending {
-        let (memory, path, sha) = (s(row, "memory_id"), s(row, "relpath"), s(row, "sha256"));
-        let (start, end) = (
-            row["byte_start"].as_u64().unwrap_or(0) as usize,
-            row["byte_end"].as_u64().unwrap_or(0) as usize,
-        );
-        // The same bytes pinned for another memory (a refresh draft, a
-        // later revision applied to another id) need no new resolution.
-        if let Some(other) = rows(
-            db,
-            "SELECT covered,symbols,episode FROM gf_symbol_pins WHERE repository_id=? AND relpath=? AND sha256=? AND byte_start=? AND byte_end=? AND state='pinned' LIMIT 1",
-            params![repository, path, sha, start as i64, end as i64],
-        )?
-        .pop()
-        {
-            pinned += db.execute(
-                update,
-                params![
-                    repository,
-                    memory,
-                    path,
-                    sha,
-                    start as i64,
-                    end as i64,
-                    other["covered"].as_i64(),
-                    other["symbols"].as_str(),
-                    other["episode"].as_str(),
-                    stamp
-                ],
-            )?;
+    let untwinned: Vec<&QuoteSpan> = pending
+        .iter()
+        .filter(|pin| pin.twin.is_none())
+        .map(|pin| &pin.span)
+        .collect();
+    let paths: BTreeSet<String> = untwinned.iter().map(|span| span.relpath.clone()).collect();
+    let mut live_rows: HashMap<String, Vec<Live>> = HashMap::new();
+    for row in db.heads_in_files(repository, &paths)? {
+        live_rows
+            .entry(row.relpath.clone())
+            .or_default()
+            .push(Live::from(row));
+    }
+    let mut described: HashMap<(&str, &str), Option<Vec<Live>>> = HashMap::new();
+    for span in &untwinned {
+        let key = (span.relpath.as_str(), span.sha256.as_str());
+        if let std::collections::hash_map::Entry::Vacant(slot) = described.entry(key) {
+            let rows = live_rows.get(&span.relpath).cloned().unwrap_or_default();
+            slot.insert(describe_rows(
+                db,
+                repository,
+                episode.as_deref(),
+                &mut manifest,
+                rows,
+                &span.relpath,
+                &span.sha256,
+            )?);
+        }
+    }
+    let shas: BTreeSet<String> = described
+        .iter()
+        .filter(|(_, found)| found.is_some())
+        .map(|((_, sha), _)| sha.to_string())
+        .collect();
+    let contents: HashMap<String, String> =
+        db.object_contents(repository, &shas)?.into_iter().collect();
+    let mut resolved = Vec::new();
+    for PendingPin { memory, span, twin } in &pending {
+        if let Some(outcome) = twin {
+            resolved.push((memory.clone(), span.clone(), outcome.clone()));
             continue;
         }
-        let file = match files.entry((path.to_string(), sha.to_string())) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let described =
-                    describe(db, repository, episode.as_deref(), &mut manifest, path, sha)?;
-                let content = match described {
-                    Some(_) => rows(
-                        db,
-                        "SELECT content FROM repo_objects WHERE repository_id=? AND sha256=?",
-                        params![repository, sha],
-                    )?
-                    .first()
-                    .map(|r| s(r, "content").to_string()),
-                    None => None,
-                };
-                entry.insert(
-                    described
-                        .zip(content)
-                        .map(|(rows, content)| (content, rows)),
-                )
-            }
-        };
-        let Some((content, live)) = file else {
+        let Some(live) = described
+            .get(&(span.relpath.as_str(), span.sha256.as_str()))
+            .and_then(Option::as_ref)
+        else {
             continue;
         };
-        if content.get(start..end).is_none() {
+        let Some(content) = contents.get(&span.sha256) else {
+            continue;
+        };
+        if content.get(span.byte_start..span.byte_end).is_none() {
             continue;
         }
-        let (covered, hits) = cover(content, live, start, end);
-        // Judged by its symbol only inside one symbol, as `anchor` judges.
+        let (covered, hits) = cover(content, live, span.byte_start, span.byte_end);
         let covered = occurrence_rule(covered, hits.len()) == RULE_SYMBOLS;
         let symbols: Vec<Value> = hits
             .iter()
@@ -1091,23 +978,17 @@ pub fn pin_pending(db: &Connection, repository: &str) -> Result<usize> {
                 )
             })
             .collect();
-        pinned += db.execute(
-            update,
-            params![
-                repository,
-                memory,
-                path,
-                sha,
-                start as i64,
-                end as i64,
-                i64::from(covered),
-                json!(symbols).to_string(),
-                episode,
-                stamp
-            ],
-        )?;
+        resolved.push((
+            memory.clone(),
+            span.clone(),
+            PinOutcome {
+                covered,
+                symbols: json!(symbols).to_string(),
+                episode: episode.clone(),
+            },
+        ));
     }
-    Ok(pinned)
+    Ok(db.pin_quotes(repository, &resolved)?)
 }
 
 /// `memory.import` re-grounds a memory's links in the
@@ -1165,6 +1046,15 @@ pub fn reground(
     let mut unresolved: BTreeSet<String> = BTreeSet::new();
     let mut rows_by_file: HashMap<String, Vec<Live>> = HashMap::new();
     let mut failed = 0;
+    let wanted: BTreeSet<String> = list
+        .iter()
+        .filter(|entry| s(entry, "state") == "resolved")
+        .filter_map(|entry| {
+            serde_json::from_value::<LogicalIdentity>(entry["identity"].clone()).ok()
+        })
+        .map(|identity| identity.stable_id(&scope))
+        .collect();
+    let heads = Heads::read(db, repository, &wanted, &BTreeSet::new())?;
     for entry in list {
         let path = entry_path(&entry).to_string();
         let doc = docs.get(format!("file:{path}").as_str());
@@ -1210,12 +1100,7 @@ pub fn reground(
                     continue;
                 };
                 let id = identity.stable_id(&scope);
-                let row = select(
-                    db,
-                    "repository_id=?1 AND stable_id=?2",
-                    params![repository, id],
-                )?
-                .pop();
+                let row = heads.by_id.get(&id).cloned();
                 match row {
                     Some(row) if row.sha256 != s(doc, "sha256") => {
                         out.push(fail(entry, "projection_pending"))
@@ -1378,16 +1263,18 @@ impl<'a> Lander<'a> {
     ) -> Result<Vec<std::result::Result<Landed, &'static str>>> {
         let (db, repository) = (self.db, self.repository);
         let mut out = Vec::with_capacity(anchors.len());
+        let files: BTreeSet<String> = anchors
+            .iter()
+            .filter_map(|anchor| serde_json::from_value::<LogicalIdentity>(anchor.clone()).ok())
+            .map(|identity| identity.relpath)
+            .collect();
+        let heads = Heads::read(db, repository, &BTreeSet::new(), &files)?;
         for anchor in anchors {
             let Ok(identity) = serde_json::from_value::<LogicalIdentity>(anchor.clone()) else {
                 out.push(Err(LAND_INCOMPLETE));
                 continue;
             };
-            let mut rows = select(
-                db,
-                "repository_id=?1 AND relpath=?2 AND qualified_name=?3",
-                params![repository, identity.relpath, identity.qualified_name],
-            )?;
+            let mut rows = heads.named(&identity.relpath, &identity.qualified_name);
             rows.retain(|r| {
                 r.identity.kind == identity.kind && r.identity.ordinal == identity.ordinal
             });
@@ -1398,7 +1285,7 @@ impl<'a> Lander<'a> {
                 // and only when an anchor is not where the pack had it.
                 if self.by_name.is_none() {
                     let mut all: HashMap<(String, String), Vec<Live>> = HashMap::new();
-                    for row in select(db, "repository_id=?1", params![repository])? {
+                    for row in db.heads_of(repository)?.into_iter().map(Live::from) {
                         all.entry((
                             row.identity.qualified_name.clone(),
                             row.identity.kind.clone(),
@@ -1596,22 +1483,25 @@ impl Check {
             return Ok(check);
         }
         if !pin_memories.is_empty() {
-            for row in rows(
-                db,
-                "SELECT memory_id,relpath,sha256,byte_start,byte_end,state,covered,symbols FROM gf_symbol_pins WHERE repository_id=?1 AND memory_id IN (SELECT value FROM json_each(?2))",
-                params![repository, json!(pin_memories).to_string()],
-            )? {
-                let symbols: Vec<Value> =
-                    serde_json::from_str(row["symbols"].as_str().unwrap_or("[]"))?;
+            let owners: BTreeSet<String> = pin_memories.iter().map(|id| id.to_string()).collect();
+            for row in db.pins_of(repository, &owners)? {
+                let symbols: Vec<Value> = serde_json::from_str(&row.symbols).unwrap_or_default();
                 let pin = Pin {
-                    pinned: row["state"] == "pinned",
-                    covered: row["covered"].as_i64() == Some(1),
+                    pinned: row.pinned,
+                    covered: row.covered,
                     symbols: symbols
                         .iter()
                         .map(|l| (s(l, "stable_id").to_string(), s(l, "revision").to_string()))
                         .collect(),
                 };
-                check.pins.insert(pin_key(s(&row, "memory_id"), &row), pin);
+                let key = (
+                    row.memory,
+                    row.span.relpath,
+                    row.span.sha256,
+                    row.span.byte_start as u64,
+                    row.span.byte_end as u64,
+                );
+                check.pins.insert(key, pin);
             }
         }
         // Pinned symbols of changed files are checked like resolved links.
@@ -1652,15 +1542,8 @@ impl Check {
                 break;
             }
             let mut next = BTreeSet::new();
-            for row in rows(
-                db,
-                "SELECT from_stable_id,to_stable_id FROM gf_symbol_moves WHERE repository_id=?1 AND from_stable_id IN (SELECT value FROM json_each(?2))",
-                params![repository, json!(missing).to_string()],
-            )? {
-                let to = s(&row, "to_stable_id").to_string();
-                check
-                    .moves
-                    .insert(s(&row, "from_stable_id").to_string(), to.clone());
+            for (from, to) in db.moves_from(repository, &missing)? {
+                check.moves.insert(from, to.clone());
                 if !check.rows.contains_key(&to) && !check.moves.contains_key(&to) {
                     next.insert(to);
                 }
@@ -1674,26 +1557,20 @@ impl Check {
         // A link whose id now names another symbol while its own bytes live
         // on under the same name (a same-name symbol inserted above shifted
         // the ordinals) reads as missing, not changed.
-        let mut shifted = db.prepare_cached(
-            "SELECT 1 FROM gf_symbol_heads WHERE repository_id=?1 AND relpath=?2 AND qualified_name=?3 AND kind=?4 AND revision=?5 AND stable_id<>?6 LIMIT 1",
-        )?;
-        for (stable, revision) in &changed_links {
-            let Some(row) = check.rows.get(stable) else {
-                continue;
-            };
-            if &row.revision != revision
-                && shifted.exists(params![
-                    repository,
-                    row.identity.relpath,
-                    row.identity.qualified_name,
-                    row.identity.kind,
-                    revision,
-                    stable
-                ])?
-            {
-                check.shifted.insert(stable.clone());
-            }
-        }
+        let probes: Vec<ShiftProbe> = changed_links
+            .iter()
+            .filter_map(|(stable, revision)| {
+                let row = check.rows.get(stable)?;
+                (&row.revision != revision).then(|| ShiftProbe {
+                    stable_id: stable.clone(),
+                    relpath: row.identity.relpath.clone(),
+                    qualified_name: row.identity.qualified_name.clone(),
+                    kind: row.identity.kind.clone(),
+                    revision: revision.clone(),
+                })
+            })
+            .collect();
+        check.shifted = db.shifted_links(repository, &probes)?.into_iter().collect();
         let docs: HashMap<&str, &Value> = documents.iter().map(|d| (s(d, "id"), d)).collect();
         for row in check.rows.values() {
             let id = format!("file:{}", row.identity.relpath);

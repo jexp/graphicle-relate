@@ -45,14 +45,18 @@
 //! none, and the code arm also leaves out document nodes and their
 //! `references` edges, as `rank` and `graph_local` leave out documents'
 //! file edges to code, so no document reaches code.
-use crate::db::{Connection, params};
+use crate::db::Connection;
 use crate::{
     Error, Result, digest, graph_projection, now,
     query::Snapshot,
-    store::{Principal, Store, one, rows, s},
+    store::{Principal, Store, s},
 };
 use graphicle::graph::Graph;
 use graphicle_memory::graph::span;
+use graphicle_store::doc_links::{
+    CheckpointMove, ConnectorDocument, DocLinkStore, DocumentLinks, DocumentRef, FlaggedWindow,
+    LinkRow, LinkSource, NewLink, TextRef, Window as ByteWindow,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -86,38 +90,6 @@ pub const MAX_CODE_SPANS: usize = 1000;
 /// A lifted paragraph of a document that no passage covers.
 const PARAGRAPH_BYTES: usize = 1600;
 
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS gf_doc_links (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    repository_id TEXT NOT NULL REFERENCES repo_projects(id) ON DELETE CASCADE,
-    document_id TEXT NOT NULL, document_sha256 TEXT NOT NULL, source_kind TEXT NOT NULL,
-    byte_start INTEGER NOT NULL, byte_end INTEGER NOT NULL,
-    mention TEXT NOT NULL, mark TEXT NOT NULL,
-    state TEXT NOT NULL, scope TEXT, candidates INTEGER NOT NULL,
-    target_repository_id TEXT REFERENCES repo_projects(id) ON DELETE CASCADE,
-    stable_id TEXT, target_relpath TEXT, target_sha256 TEXT,
-    target_start INTEGER, target_end INTEGER, target TEXT NOT NULL DEFAULT '{}',
-    rung TEXT NOT NULL, producer TEXT NOT NULL, created_at TEXT NOT NULL,
-    stale TEXT, baseline TEXT);
-CREATE INDEX IF NOT EXISTS gf_doc_links_document ON gf_doc_links(repository_id,document_id);
-CREATE INDEX IF NOT EXISTS gf_doc_links_file ON gf_doc_links(target_repository_id,target_relpath)
-    WHERE state='linked';
-CREATE INDEX IF NOT EXISTS gf_doc_links_symbol ON gf_doc_links(target_repository_id,stable_id)
-    WHERE state='linked';
-CREATE TABLE IF NOT EXISTS gf_doc_link_sources (
-    repository_id TEXT NOT NULL REFERENCES repo_projects(id) ON DELETE CASCADE,
-    document_id TEXT NOT NULL, source_kind TEXT NOT NULL, document_sha256 TEXT NOT NULL,
-    input TEXT NOT NULL, counts TEXT NOT NULL, updated_at TEXT NOT NULL,
-    dependencies TEXT NOT NULL DEFAULT '{}',
-    PRIMARY KEY(repository_id,document_id));
-CREATE TABLE IF NOT EXISTS gf_doc_link_checkpoints (
-    repository_id TEXT PRIMARY KEY REFERENCES repo_projects(id) ON DELETE CASCADE,
-    episode TEXT, updated_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS gf_doc_link_state (
-    workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
-    rules TEXT NOT NULL, updated_at TEXT NOT NULL);
-";
-
 /// The link tables (additive): one row per mention
 /// (`gf_doc_links`), one per document read (`gf_doc_link_sources`: what its
 /// rows were computed from, what they depend on and their counts), the
@@ -137,61 +109,20 @@ pub fn relink_pending(db: &Connection) -> Result<bool> {
     if !crate::store::table_exists(db, "gf_doc_link_state")? {
         return Ok(true);
     }
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM workspaces w WHERE NOT EXISTS \
-           (SELECT 1 FROM gf_doc_link_state s WHERE s.workspace_id=w.id AND s.rules=?) \
-         AND EXISTS(SELECT 1 FROM am_jobs j JOIN repo_projects r ON r.id=j.repository_id WHERE r.workspace_id=w.id AND j.kind='link') \
-         AND NOT EXISTS(SELECT 1 FROM am_jobs j JOIN repo_projects r ON r.id=j.repository_id WHERE r.workspace_id=w.id AND j.kind='link' AND j.state IN ('queued','retry','running')))",
-        [RULES],
-        |r| r.get(0),
-    )?)
+    Ok(DocLinkStore::relink_pending(db, RULES)?)
 }
 
 pub fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(SCHEMA)?;
+    db.create_doc_link_tables()?;
     crate::store::ensure_column(
         db,
         "gf_doc_link_sources",
         "dependencies",
         "TEXT NOT NULL DEFAULT '{}'",
     )?;
-    // Stale mentions: each row's flag and the baseline it was judged
-    // against, and the baselines themselves.
     crate::store::ensure_column(db, "gf_doc_links", "stale", "TEXT")?;
     crate::store::ensure_column(db, "gf_doc_links", "baseline", "TEXT")?;
-    db.execute_batch(crate::doc_stale::SCHEMA)?;
-    for row in rows(
-        db,
-        "SELECT w.id FROM workspaces w WHERE NOT EXISTS \
-         (SELECT 1 FROM gf_doc_link_state s WHERE s.workspace_id=w.id AND s.rules=?)",
-        [RULES],
-    )? {
-        let workspace = s(&row, "id");
-        let jobs = "FROM am_jobs j JOIN repo_projects r ON r.id=j.repository_id \
-                    WHERE r.workspace_id=? AND j.kind='link'";
-        if one(
-            db,
-            &format!("SELECT 1 AS yes {jobs} AND j.state IN ('queued','retry','running') LIMIT 1"),
-            [workspace],
-        )?
-        .is_some()
-        {
-            continue;
-        }
-        if let Some(latest) = one(
-            db,
-            &format!("SELECT j.id {jobs} ORDER BY j.updated_at DESC,j.id LIMIT 1"),
-            [workspace],
-        )? {
-            let stamp = now();
-            db.execute(
-                "UPDATE am_jobs SET state='queued',attempt=0,not_before=?,updated_at=?,error=NULL,\
-                 lease_token=NULL,lease_until=NULL WHERE id=?",
-                params![stamp, stamp, s(&latest, "id")],
-            )?;
-        }
-    }
-    Ok(())
+    Ok(db.requeue_link_jobs(RULES, &now())?)
 }
 
 // ---------------------------------------------------------------------------
@@ -1106,9 +1037,8 @@ impl Changed {
 }
 
 /// Note a node row's label and the base name of its file.
-fn note_row(found: &mut HashSet<String>, label: crate::db::types::ValueRef<'_>, owner: &str) {
-    if let crate::db::types::ValueRef::Text(text) = label {
-        let text = String::from_utf8_lossy(text);
+fn note_row(found: &mut HashSet<String>, label: Option<&str>, owner: &str) {
+    if let Some(text) = label {
         let label = symbol_label(text.trim());
         if !label.is_empty() {
             found.insert(label.to_string());
@@ -1117,18 +1047,6 @@ fn note_row(found: &mut HashSet<String>, label: crate::db::types::ValueRef<'_>, 
     if let Some(base) = posix(owner).rsplit('/').next().filter(|b| !b.is_empty()) {
         found.insert(base.to_string());
     }
-}
-
-/// `project`'s recorded episodes and their sequence numbers.
-fn sequences(db: &Connection, project: &str) -> Result<HashMap<String, i64>> {
-    let mut select =
-        db.prepare_cached("SELECT episode,sequence FROM gf_episodes WHERE repository_id=?")?;
-    let mut found = HashMap::new();
-    let mut listed = select.query([project])?;
-    while let Some(row) = listed.next()? {
-        found.insert(row.get(0)?, row.get(1)?);
-    }
-    Ok(found)
 }
 
 /// The labels, and files' base names, of every node of `project`'s
@@ -1145,29 +1063,20 @@ fn labels_at(db: &Connection, project: &str, episode: &str) -> Result<Arc<HashSe
     {
         return Ok(found.clone());
     }
-    let known = sequences(db, project)?;
+    let known = db.episode_sequences(project)?;
     let at = *known
         .get(episode)
         .ok_or_else(|| Error::bad("Unknown graph episode for this repository"))?;
-    // The latest episode's nodes are the live rows; an older one's are
-    // read as of it, as `graph_projection::load` reads them.
-    let sql = if known.values().all(|&sequence| sequence <= at) {
-        "SELECT json_extract(attributes,'$.label'),owner,valid_from_episode,valid_to_episode \
-         FROM gf_nodes WHERE repository_id=? AND valid_to_episode IS NULL"
-    } else {
-        "SELECT json_extract(attributes,'$.label'),owner,valid_from_episode,valid_to_episode \
-         FROM gf_nodes WHERE repository_id=?"
-    };
-    let mut select = db.prepare_cached(sql)?;
-    let mut listed = select.query([project])?;
+    let live_only = known.values().all(|&sequence| sequence <= at);
     let mut found = HashSet::new();
-    while let Some(row) = listed.next()? {
-        let from: String = row.get(2)?;
-        let to: Option<String> = row.get(3)?;
-        let live = known.get(&from).is_some_and(|&f| f <= at)
-            && to.is_none_or(|to| known.get(&to).is_some_and(|&t| t > at));
+    for node in db.node_names(project, live_only)? {
+        let live = known.get(&node.valid_from).is_some_and(|&f| f <= at)
+            && node
+                .valid_to
+                .as_ref()
+                .is_none_or(|to| known.get(to).is_some_and(|&t| t > at));
         if live {
-            note_row(&mut found, row.get_ref(0)?, &row.get::<_, String>(1)?);
+            note_row(&mut found, node.label.as_deref(), &node.owner);
         }
     }
     let found = Arc::new(found);
@@ -1196,19 +1105,13 @@ fn changed(
         (None, Some(to)) => return Ok(Changed::Names(labels_at(db, project, to)?)),
         (Some(from), Some(to)) => (from, to),
     };
-    let known = sequences(db, project)?;
+    let known = db.episode_sequences(project)?;
     let (Some(&a), Some(&b)) = (known.get(from), known.get(to)) else {
         return Ok(Changed::All);
     };
-    let mut select = db.prepare_cached(
-        "SELECT json_extract(attributes,'$.label'),owner FROM gf_nodes WHERE repository_id=?1 AND (\
-         valid_from_episode IN (SELECT episode FROM gf_episodes WHERE repository_id=?1 AND sequence>?2 AND sequence<=?3) \
-         OR valid_to_episode IN (SELECT episode FROM gf_episodes WHERE repository_id=?1 AND sequence>?2 AND sequence<=?3))",
-    )?;
-    let mut listed = select.query(params![project, a.min(b), a.max(b)])?;
     let mut found = HashSet::new();
-    while let Some(row) = listed.next()? {
-        note_row(&mut found, row.get_ref(0)?, &row.get::<_, String>(1)?);
+    for node in db.node_names_changed(project, a.min(b), a.max(b))? {
+        note_row(&mut found, node.label.as_deref(), &node.owner);
     }
     Ok(Changed::Names(Arc::new(found)))
 }
@@ -1217,12 +1120,7 @@ fn changed(
 /// generation and its latest recorded episode. While it holds, no project's
 /// head set or recorded episodes, and so no project's reading, changed.
 fn fingerprint(db: &Connection, workspace: &str) -> Result<Value> {
-    Ok(json!(rows(
-        db,
-        "SELECT r.id,r.generation,(SELECT coalesce(max(e.sequence),0) FROM gf_episodes e WHERE e.repository_id=r.id) AS sequence \
-         FROM repo_projects r WHERE r.workspace_id=? ORDER BY r.created_at,r.id",
-        [workspace],
-    )?))
+    Ok(json!(db.project_states(workspace)?))
 }
 
 /// The episode each project of the workspace resolves against now, PR
@@ -1230,19 +1128,14 @@ fn fingerprint(db: &Connection, workspace: &str) -> Result<Value> {
 fn readings(db: &Connection, workspace: &str) -> Result<BTreeMap<String, String>> {
     let scratch = graph_projection::pr_scratch_projects(db, workspace)?;
     let mut out = BTreeMap::new();
-    for row in rows(
-        db,
-        "SELECT id FROM repo_projects WHERE workspace_id=?",
-        [workspace],
-    )? {
-        let id = s(&row, "id");
-        if scratch.contains(id) {
+    for id in db.workspace_projects(workspace)? {
+        if scratch.contains(&id) {
             continue;
         }
-        let heads = crate::store::heads(db, id)?;
+        let heads = crate::store::heads(db, &id)?;
         let current = graph_projection::episode_of(&heads);
-        if let Some(reading) = crate::code_graph_arm::reading(db, id, &heads, &current)? {
-            out.insert(id.to_string(), reading.episode);
+        if let Some(reading) = crate::code_graph_arm::reading(db, &id, &heads, &current)? {
+            out.insert(id, reading.episode);
         }
     }
     Ok(out)
@@ -1286,15 +1179,6 @@ struct Plan {
     fingerprint: Value,
 }
 
-fn object(db: &Connection, repository: &str, sha: &str) -> Result<Option<String>> {
-    Ok(one(
-        db,
-        "SELECT content FROM repo_objects WHERE repository_id=? AND sha256=?",
-        params![repository, sha],
-    )?
-    .map(|row| s(&row, "content").to_string()))
-}
-
 /// Whether a `.txt` page is a Sphinx source: a `conf.py` in one of its
 /// folders declares `.txt` sources (the engine's `is_sphinx_txt`).
 fn sphinx_txt(
@@ -1315,7 +1199,7 @@ fn sphinx_txt(
             Some(known) => *known,
             None => {
                 let found = match heads.get(&conf) {
-                    Some(sha) => object(db, repository, sha)?.is_some_and(|text| {
+                    Some(sha) => db.object_text(repository, sha)?.is_some_and(|text| {
                         text.lines().any(|line| {
                             line.trim_start().starts_with("source_suffix") && line.contains(".txt")
                         })
@@ -1385,7 +1269,11 @@ fn agent_sessions(kind: &str, name: &str) -> bool {
 /// reStructuredText files (Sphinx `.txt` pages when a `conf.py` declares
 /// them) and the present documents of its active connectors, except
 /// captured agent sessions and the SDK's conversation sessions.
-fn documents_of(db: &Connection, project: &Project) -> Result<Vec<Document>> {
+fn documents_of(
+    db: &Connection,
+    project: &Project,
+    connector_documents: &[&ConnectorDocument],
+) -> Result<Vec<Document>> {
     let mut found = Vec::new();
     let mut conf = HashMap::new();
     for (path, sha) in &project.heads {
@@ -1410,32 +1298,23 @@ fn documents_of(db: &Connection, project: &Project) -> Result<Vec<Document>> {
             input: String::new(),
         });
     }
-    for row in rows(
-        db,
-        "SELECT d.connector_id,d.id,d.sha256,json_extract(d.metadata,'$.code_spans') AS spans,c.kind,c.name \
-         FROM am_connector_docs d JOIN am_connectors c ON c.id=d.connector_id \
-         WHERE c.repository_id=? AND c.state='active' AND d.present=1 \
-         AND coalesce(json_extract(d.metadata,'$.provider_metadata.schema'),'')<>? ORDER BY d.connector_id,d.id",
-        params![project.id, SDK_SESSION_SCHEMA],
-    )? {
-        if agent_sessions(s(&row, "kind"), s(&row, "name")) {
+    for row in connector_documents {
+        if agent_sessions(&row.kind, &row.name) {
             continue;
         }
-        let spans = row["spans"]
-            .as_str()
+        let spans = row
+            .spans
+            .as_deref()
             .and_then(|text| serde_json::from_str(text).ok())
             .unwrap_or(Value::Null);
         found.push(Document {
             project: project.id.clone(),
-            id: format!("connector:{}:{}", s(&row, "connector_id"), s(&row, "id")),
+            id: format!("connector:{}:{}", row.connector, row.id),
             kind: "connector_source",
             format: Format::Connector,
-            sha: s(&row, "sha256").to_string(),
+            sha: row.sha.clone(),
             path: None,
-            connector: Some((
-                s(&row, "connector_id").to_string(),
-                s(&row, "id").to_string(),
-            )),
+            connector: Some((row.connector.clone(), row.id.clone())),
             spans,
             input: String::new(),
         });
@@ -1544,31 +1423,29 @@ fn plan(db: &Connection, workspace: &str) -> Result<Plan> {
         .enumerate()
         .map(|(index, project)| (project.id.clone(), index))
         .collect();
-    let checkpoints: HashMap<String, Option<String>> = rows(
-        db,
-        "SELECT c.repository_id,c.episode FROM gf_doc_link_checkpoints c \
-         JOIN repo_projects r ON r.id=c.repository_id WHERE r.workspace_id=?",
-        [workspace],
-    )?
-    .into_iter()
-    .map(|row| {
-        (
-            s(&row, "repository_id").to_string(),
-            row["episode"].as_str().map(str::to_string),
-        )
-    })
-    .collect();
+    let checkpoints = db.link_checkpoints(workspace)?;
     let retired: Vec<String> = checkpoints
         .keys()
         .filter(|id| !by_id.contains_key(*id))
         .cloned()
         .collect();
-    let rules_current = one(
-        db,
-        "SELECT 1 AS yes FROM gf_doc_link_state WHERE workspace_id=? AND rules=?",
-        params![workspace, RULES],
-    )?
-    .is_some();
+    let rules_current = db.link_rules_current(workspace, RULES)?;
+    let project_ids: Vec<String> = projects.iter().map(|project| project.id.clone()).collect();
+    let mut connector_documents: HashMap<&str, Vec<&ConnectorDocument>> = HashMap::new();
+    let connector_rows = db.connector_documents(&project_ids, SDK_SESSION_SCHEMA)?;
+    for row in &connector_rows {
+        connector_documents
+            .entry(row.project.as_str())
+            .or_default()
+            .push(row);
+    }
+    let mut sources: HashMap<String, Vec<LinkSource>> = HashMap::new();
+    for source in db.link_sources(&project_ids)? {
+        sources
+            .entry(source.project.clone())
+            .or_default()
+            .push(source);
+    }
     let mut checker = Checker {
         db,
         projects: &projects,
@@ -1581,26 +1458,27 @@ fn plan(db: &Connection, workspace: &str) -> Result<Plan> {
     let mut documents = Vec::new();
     let mut gone = Vec::new();
     for (index, project) in projects.iter().enumerate() {
-        let found = documents_of(db, project)?;
-        let stored: HashMap<String, (String, String)> = rows(
+        let found = documents_of(
             db,
-            "SELECT document_id,input,dependencies FROM gf_doc_link_sources WHERE repository_id=?",
-            [&project.id],
-        )?
-        .into_iter()
-        .map(|row| {
-            (
-                s(&row, "document_id").to_string(),
+            project,
+            connector_documents
+                .get(project.id.as_str())
+                .map_or(&[][..], Vec::as_slice),
+        )?;
+        let stored: HashMap<&str, (&str, &str)> = sources
+            .get(&project.id)
+            .into_iter()
+            .flatten()
+            .map(|source| {
                 (
-                    s(&row, "input").to_string(),
-                    s(&row, "dependencies").to_string(),
-                ),
-            )
-        })
-        .collect();
+                    source.document_id.as_str(),
+                    (source.input.as_str(), source.dependencies.as_str()),
+                )
+            })
+            .collect();
         let present: HashSet<&str> = found.iter().map(|d| d.id.as_str()).collect();
-        for document in stored.keys().filter(|id| !present.contains(id.as_str())) {
-            gone.push((project.id.clone(), document.clone()));
+        for document in stored.keys().filter(|id| !present.contains(**id)) {
+            gone.push((project.id.clone(), document.to_string()));
         }
         // A reStructuredText page's literals depend on which paths exist
         // (`names_module`), not on their bytes.
@@ -1612,7 +1490,7 @@ fn plan(db: &Connection, workspace: &str) -> Result<Plan> {
             document.input = digest(&json!({"rules":RULES,"sha256":document.sha,
                 "format":document.format.name(),"spans":document.spans,
                 "paths":if document.format == Format::Rst { json!(paths) } else { Value::Null }}));
-            let current = match stored.get(&document.id) {
+            let current = match stored.get(document.id.as_str()) {
                 Some((input, dependencies)) if *input == document.input => {
                     serde_json::from_str::<Dependencies>(dependencies)
                         .is_ok_and(|dependencies| !checker.stale(&dependencies, index))
@@ -1687,13 +1565,25 @@ fn compute(db: &Connection, plan: &Plan) -> Resolved {
     let mut windows: HashMap<(String, String), Option<Window>> = HashMap::new();
     let mut files: Lines = HashMap::new();
     let mut out = Resolved::default();
+    let wanted: Vec<TextRef> = plan
+        .documents
+        .iter()
+        .map(|document| TextRef {
+            project: document.project.clone(),
+            document: document.id.clone(),
+            sha: document.path.as_ref().map(|_| document.sha.clone()),
+        })
+        .collect();
+    let mut contents = db.document_texts(&wanted).unwrap_or_default();
     for document in &plan.documents {
         let project = &plan.projects[plan.by_id[&document.project]];
+        let content = contents.remove(&(document.project.clone(), document.id.clone()));
         match compute_one(
             db,
             plan,
             project,
             document,
+            content,
             &mut views,
             &mut windows,
             &mut files,
@@ -1717,20 +1607,11 @@ fn compute_one(
     plan: &Plan,
     project: &Project,
     document: &Document,
+    content: Option<String>,
     views: &mut HashMap<String, View>,
     windows: &mut HashMap<(String, String), Option<Window>>,
     files: &mut Lines,
 ) -> Result<Option<Computed>> {
-    let content = match (&document.path, &document.connector) {
-        (Some(_), _) => object(db, &project.id, &document.sha)?,
-        (None, Some((connector, id))) => one(
-            db,
-            "SELECT content FROM am_connector_docs WHERE connector_id=? AND id=?",
-            params![connector, id],
-        )?
-        .map(|row| s(&row, "content").to_string()),
-        _ => None,
-    };
     let Some(content) = content else {
         return Ok(None);
     };
@@ -1883,7 +1764,8 @@ fn target_window(
     };
     let key = (index.repository.clone(), sha.clone());
     if !files.contains_key(&key) {
-        let lines = object(db, &index.repository, &sha)?
+        let lines = db
+            .object_text(&index.repository, &sha)?
             .map(|content| (content.len(), span::line_starts(&content)));
         files.insert(key.clone(), lines);
     }
@@ -1913,41 +1795,30 @@ fn target_window(
     Ok(Some((sha, bytes.start, bytes.end, start, end_line)))
 }
 
-/// The document's current sha256: its head, or its present connector copy.
-fn current_sha(db: &Connection, document: &Document) -> Result<Option<String>> {
-    let row = match (&document.path, &document.connector) {
-        (Some(path), _) => one(
-            db,
-            "SELECT sha256 FROM repo_heads WHERE repository_id=? AND path=?",
-            params![document.project, path],
-        )?,
-        (None, Some((connector, id))) => one(
-            db,
-            "SELECT d.sha256 FROM am_connector_docs d JOIN am_connectors c ON c.id=d.connector_id \
-             WHERE d.connector_id=? AND d.id=? AND d.present=1 AND c.state='active'",
-            params![connector, id],
-        )?,
+fn document_ref(document: &Document) -> Option<DocumentRef> {
+    match (&document.path, &document.connector) {
+        (Some(path), _) => Some(DocumentRef::File {
+            project: document.project.clone(),
+            path: path.clone(),
+        }),
+        (None, Some((connector, id))) => Some(DocumentRef::Connector {
+            connector: connector.clone(),
+            id: id.clone(),
+        }),
         _ => None,
-    };
-    Ok(row.map(|row| s(&row, "sha256").to_string()))
+    }
 }
 
-/// Replace one document's rows (this program's only: an extension's rows
-/// are its own) and record what they were computed from.
-fn write(db: &Connection, computed: &Computed) -> Result<usize> {
+/// One document's replacement of its rows (this program's only: an
+/// extension's rows are its own) and the record of what they were computed from.
+fn replacement(
+    computed: &Computed,
+    stored: &[graphicle_store::doc_links::BaselineRow],
+    stamp: &str,
+) -> Result<DocumentLinks> {
     let document = &computed.document;
-    db.execute(
-        "DELETE FROM gf_doc_links WHERE repository_id=? AND document_id=? AND producer=?",
-        params![document.project, document.id, PRODUCER],
-    )?;
-    let stamp = now();
-    let mut insert = db.prepare_cached(
-        "INSERT INTO gf_doc_links(repository_id,document_id,document_sha256,source_kind,byte_start,byte_end,\
-         mention,mark,state,scope,candidates,target_repository_id,stable_id,target_relpath,target_sha256,\
-         target_start,target_end,target,rung,producer,created_at,stale,baseline) \
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-    )?;
-    let mut baselines = crate::doc_stale::Baselines::load(db, &document.project, &document.id)?;
+    let mut baselines = crate::doc_stale::Baselines::from_rows(stored);
+    let mut links = Vec::with_capacity(computed.rows.len());
     for row in &computed.rows {
         let (state, scope, candidates, target) = match &row.outcome {
             Outcome::Linked(target, scope) => {
@@ -1972,51 +1843,40 @@ fn write(db: &Connection, computed: &Computed) -> Result<usize> {
                 "qualified_name":t.qualified_name,"kind":t.kind,"relpath":t.relpath,
                 "line":facts["line"],"episode":t.episode})
         });
-        let flag = baselines.judge(&row.passage, &row.text, state, current.as_ref(), &stamp);
-        insert.execute(params![
-            document.project,
-            document.id,
-            document.sha,
-            document.kind,
-            row.mention.byte_start as i64,
-            row.mention.byte_end as i64,
-            row.text,
-            row.mention.mark,
-            state,
-            scope,
-            candidates as i64,
-            target.map(|t| t.repository.clone()),
-            target.and_then(|t| t.stable_id.clone()),
-            target.map(|t| t.relpath.clone()),
-            window.map(|w| w.0.clone()),
-            window.map(|w| w.1 as i64),
-            window.map(|w| w.2 as i64),
-            facts.to_string(),
-            RUNG,
-            PRODUCER,
-            stamp,
-            flag.as_ref().map(|(state, _)| *state),
-            flag.as_ref().map(|(_, baseline)| baseline.to_string())
-        ])?;
+        let flag = baselines.judge(&row.passage, &row.text, state, current.as_ref(), stamp);
+        links.push(NewLink {
+            byte_start: row.mention.byte_start as i64,
+            byte_end: row.mention.byte_end as i64,
+            mention: row.text.clone(),
+            mark: row.mention.mark.to_string(),
+            state: state.to_string(),
+            scope: scope.map(str::to_string),
+            candidates: candidates as i64,
+            target_repository_id: target.map(|t| t.repository.clone()),
+            stable_id: target.and_then(|t| t.stable_id.clone()),
+            target_relpath: target.map(|t| t.relpath.clone()),
+            target_sha256: window.map(|w| w.0.clone()),
+            target_start: window.map(|w| w.1 as i64),
+            target_end: window.map(|w| w.2 as i64),
+            target: facts.to_string(),
+            rung: RUNG.to_string(),
+            stale: flag.as_ref().map(|(state, _)| state.to_string()),
+            baseline: flag.as_ref().map(|(_, baseline)| baseline.to_string()),
+        });
     }
-    baselines.save(db, &document.project, &document.id)?;
-    db.execute(
-        "INSERT INTO gf_doc_link_sources(repository_id,document_id,source_kind,document_sha256,input,counts,updated_at,dependencies) \
-         VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(repository_id,document_id) DO UPDATE SET source_kind=excluded.source_kind,\
-         document_sha256=excluded.document_sha256,input=excluded.input,counts=excluded.counts,updated_at=excluded.updated_at,\
-         dependencies=excluded.dependencies",
-        params![
-            document.project,
-            document.id,
-            document.kind,
-            document.sha,
-            document.input,
-            computed.counts.to_string(),
-            stamp,
-            serde_json::to_string(&computed.dependencies)?
-        ],
-    )?;
-    Ok(computed.rows.len())
+    Ok(DocumentLinks {
+        project: document.project.clone(),
+        document: document.id.clone(),
+        producer: PRODUCER.to_string(),
+        source_kind: document.kind.to_string(),
+        sha: document.sha.clone(),
+        input: document.input.clone(),
+        counts: computed.counts.to_string(),
+        dependencies: serde_json::to_string(&computed.dependencies)?,
+        stamp: stamp.to_string(),
+        links,
+        baselines: baselines.finish(),
+    })
 }
 
 /// Queue the workspace's `link` job after a connector sync or import
@@ -2034,29 +1894,12 @@ pub fn after_sync(
     connector: &str,
     p: &Principal,
 ) -> Result<Value> {
-    let Some(row) = one(
-        db,
-        "SELECT kind,name FROM am_connectors WHERE id=? AND repository_id=?",
-        params![connector, repository],
-    )?
-    else {
+    let Some(row) = db.project_connector(repository, connector)? else {
         return Ok(Value::Null);
     };
-    let read = !agent_sessions(s(&row, "kind"), s(&row, "name"))
-        && one(
-            db,
-            "SELECT 1 AS yes FROM am_connector_docs WHERE connector_id=? AND present=1 \
-             AND coalesce(json_extract(metadata,'$.provider_metadata.schema'),'')<>? LIMIT 1",
-            params![connector, SDK_SESSION_SCHEMA],
-        )?
-        .is_some();
-    let prefix = format!("connector:{connector}:");
-    let linked = one(
-        db,
-        "SELECT 1 AS yes FROM gf_doc_link_sources WHERE repository_id=? AND substr(document_id,1,length(?2))=?2 LIMIT 1",
-        params![repository, prefix],
-    )?
-    .is_some();
+    let read = !agent_sessions(&row.kind, &row.name)
+        && db.connector_reads_documents(connector, SDK_SESSION_SCHEMA)?;
+    let linked = db.connector_source_linked(repository, connector)?;
     if !read && !linked {
         return Ok(json!({"skipped":"no documents read for links"}));
     }
@@ -2176,7 +2019,7 @@ fn write_all(
     let mut moved = false;
     // Documents written by earlier batches: computed against the plan's
     // episodes, which the checkpoints only reach once every batch is in.
-    let mut written: Vec<(&str, &str)> = Vec::new();
+    let mut written: Vec<(String, String)> = Vec::new();
     for (number, batch) in batches.iter().enumerate() {
         let last = number + 1 == batches.len();
         let wrote = store.transaction(|db| {
@@ -2186,20 +2029,10 @@ fn write_all(
                 // The plan read what has changed since: what this run wrote
                 // is read again whatever the checkpoints say, and so is the
                 // rest, by the job queued here.
-                for (project, document) in &written {
-                    db.execute(
-                        "UPDATE gf_doc_link_sources SET input='retry' WHERE repository_id=? AND document_id=?",
-                        params![project, document],
-                    )?;
-                }
-                if let Some(first) = one(
-                    db,
-                    "SELECT id FROM repo_projects WHERE workspace_id=? ORDER BY created_at,id LIMIT 1",
-                    [workspace],
-                )? {
-                    let first = s(&first, "id");
-                    let episode = graph_projection::current_episode(db, first)?;
-                    crate::jobs::enqueue_link(db, first, &p, &episode)?;
+                db.mark_documents_retry(&written)?;
+                if let Some(first) = db.first_project(workspace)? {
+                    let episode = graph_projection::current_episode(db, &first)?;
+                    crate::jobs::enqueue_link(db, &first, &p, &episode)?;
                 }
                 return Ok(false);
             }
@@ -2215,32 +2048,46 @@ fn write_all(
                 readable.insert(project.to_string(), known);
                 Ok(known)
             };
-            for item in *batch {
+            let refs: Vec<Option<DocumentRef>> = batch
+                .iter()
+                .map(|item| document_ref(&item.document))
+                .collect();
+            let present: Vec<DocumentRef> = refs.iter().flatten().cloned().collect();
+            let mut shas = db.document_shas(&present)?.into_iter();
+            let mut current: Vec<&Computed> = Vec::new();
+            for (item, reference) in batch.iter().zip(&refs) {
                 let kind = item.document.kind;
-                if current_sha(db, &item.document)?.as_deref() != Some(item.document.sha.as_str()) {
+                let sha = reference.as_ref().and_then(|_| shas.next().flatten());
+                if sha.as_deref() != Some(item.document.sha.as_str()) {
                     tally.changed += usize::from(visible(db, &item.document.project, kind)?);
                     continue;
                 }
-                let rows = write(db, item)?;
-                written.push((&item.document.project, &item.document.id));
-                if visible(db, &item.document.project, kind)? {
+                current.push(item);
+            }
+            let keys: Vec<(String, String)> = current
+                .iter()
+                .map(|item| (item.document.project.clone(), item.document.id.clone()))
+                .collect();
+            let stamp = now();
+            let mut stored = db.mention_baselines(&keys)?;
+            let mut writes = Vec::with_capacity(current.len());
+            for (item, key) in current.iter().zip(&keys) {
+                let rows = stored.remove(key).unwrap_or_default();
+                writes.push(replacement(item, &rows, &stamp)?);
+            }
+            db.replace_document_links(&writes)?;
+            for item in current {
+                written.push((item.document.project.clone(), item.document.id.clone()));
+                if visible(db, &item.document.project, item.document.kind)? {
                     tally.relinked += 1;
-                    tally.mentions += rows;
+                    tally.mentions += item.rows.len();
                 }
             }
             if !last {
                 return Ok(true);
             }
-            for (project, document) in &plan.gone {
-                db.execute(
-                    "DELETE FROM gf_doc_links WHERE repository_id=? AND document_id=? AND producer=?",
-                    params![project, document, PRODUCER],
-                )?;
-                let dropped = db.execute(
-                    "DELETE FROM gf_doc_link_sources WHERE repository_id=? AND document_id=?",
-                    params![project, document],
-                )?;
-                crate::doc_stale::forget(db, project, document)?;
+            let removed = db.remove_documents(&plan.gone, PRODUCER)?;
+            for ((project, document), dropped) in plan.gone.iter().zip(removed) {
                 let kind = if document.starts_with("file:") {
                     "repository_file"
                 } else {
@@ -2252,11 +2099,8 @@ fn write_all(
             }
             // Documents that could not be resolved keep their rows and are
             // read again by the next job, whatever the checkpoints say.
+            db.mark_documents_retry(&resolved.failed)?;
             for (project, document) in &resolved.failed {
-                db.execute(
-                    "UPDATE gf_doc_link_sources SET input='retry' WHERE repository_id=? AND document_id=?",
-                    params![project, document],
-                )?;
                 let kind = if document.starts_with("file:") {
                     "repository_file"
                 } else {
@@ -2269,25 +2113,13 @@ fn write_all(
                     tally.unavailable.insert(project.clone());
                 }
             }
-            let stamp = now();
-            for (project, episode) in &advance {
-                db.execute(
-                    "INSERT INTO gf_doc_link_checkpoints(repository_id,episode,updated_at) VALUES(?,?,?) \
-                     ON CONFLICT(repository_id) DO UPDATE SET episode=excluded.episode,updated_at=excluded.updated_at",
-                    params![project, episode, stamp],
-                )?;
-            }
-            for project in &plan.retired {
-                db.execute(
-                    "DELETE FROM gf_doc_link_checkpoints WHERE repository_id=?",
-                    [project],
-                )?;
-            }
-            db.execute(
-                "INSERT INTO gf_doc_link_state(workspace_id,rules,updated_at) VALUES(?,?,?) \
-                 ON CONFLICT(workspace_id) DO UPDATE SET rules=excluded.rules,updated_at=excluded.updated_at",
-                params![workspace, RULES, stamp],
-            )?;
+            db.move_link_checkpoints(&CheckpointMove {
+                workspace,
+                rules: RULES,
+                advance: &advance,
+                retire: &plan.retired,
+                stamp: &now(),
+            })?;
             Ok(true)
         })?;
         if !wrote {
@@ -2393,25 +2225,33 @@ pub fn sdk_session(document: &Value) -> bool {
 /// or reStructuredText file, or a document of a connector other than the
 /// captured agent sessions that is not an SDK conversation `session`. (A
 /// Sphinx `.txt` page counts once it has rows.)
-fn linkable(db: &Connection, id: &str, session: bool) -> Result<bool> {
-    if let Some(path) = id.strip_prefix("file:") {
-        return Ok(format_of(path).is_some());
-    }
-    let Some((connector, _)) = id
-        .strip_prefix("connector:")
-        .and_then(|rest| rest.split_once(':'))
-    else {
-        return Ok(false);
+fn linkable(db: &Connection, documents: &[(&str, bool)]) -> Result<Vec<bool>> {
+    let connector_of = |id: &str| {
+        id.strip_prefix("connector:")
+            .and_then(|rest| rest.split_once(':'))
+            .map(|(connector, _)| connector.to_string())
     };
-    if session {
-        return Ok(false);
-    }
-    Ok(one(
-        db,
-        "SELECT kind,name FROM am_connectors WHERE id=?",
-        [connector],
-    )?
-    .is_some_and(|row| !agent_sessions(s(&row, "kind"), s(&row, "name"))))
+    let connectors: Vec<String> = documents
+        .iter()
+        .filter(|(_, session)| !session)
+        .filter_map(|(id, _)| connector_of(id))
+        .collect();
+    let names = db.connector_names(&connectors)?;
+    Ok(documents
+        .iter()
+        .map(|(id, session)| {
+            if let Some(path) = id.strip_prefix("file:") {
+                return format_of(path).is_some();
+            }
+            let Some(connector) = connector_of(id) else {
+                return false;
+            };
+            !session
+                && names
+                    .get(&connector)
+                    .is_some_and(|row| !agent_sessions(&row.kind, &row.name))
+        })
+        .collect())
 }
 
 /// The producers whose rows this program reads: its own, and those of the
@@ -2423,11 +2263,27 @@ pub fn producers() -> Vec<&'static str> {
         .collect()
 }
 
+fn producer_names() -> Vec<String> {
+    producers().into_iter().map(str::to_string).collect()
+}
+
+/// A stored link row as the readers below see it, one JSON object by column.
+fn link_value(row: &LinkRow) -> Value {
+    json!({"repository_id":row.repository_id,"document_id":row.document_id,
+        "document_sha256":row.document_sha256,"source_kind":row.source_kind,
+        "byte_start":row.byte_start,"byte_end":row.byte_end,"mention":row.mention,"mark":row.mark,
+        "state":row.state,"scope":row.scope,"candidates":row.candidates,
+        "target_repository_id":row.target_repository_id,"stable_id":row.stable_id,
+        "target_relpath":row.target_relpath,"target_sha256":row.target_sha256,
+        "target_start":row.target_start,"target_end":row.target_end,"target":row.target,
+        "rung":row.rung,"producer":row.producer,"stale":row.stale,"baseline":row.baseline})
+}
+
 /// The link rows of one project, read during a query.
 pub struct Lookup<'a> {
     db: &'a Connection,
     repository: String,
-    producers: String,
+    producers: Vec<String>,
     /// The folder the project was last synced from, when the caller names
     /// it ([`Lookup::with_folder`]): `source_age` dates files there.
     folder: Option<std::path::PathBuf>,
@@ -2460,7 +2316,7 @@ impl<'a> Lookup<'a> {
         Self {
             db,
             repository: repository.to_string(),
-            producers: json!(producers()).to_string(),
+            producers: producer_names(),
             folder: None,
         }
     }
@@ -2473,54 +2329,47 @@ impl<'a> Lookup<'a> {
     pub fn folder(&self) -> Option<&std::path::Path> {
         self.folder.as_deref()
     }
-    /// The code an excerpt names: the linked mentions inside `[a, b)` of the
-    /// project's `document` at its bytes `sha256` whose definition is in
-    /// this project, as (mention, path of the definition's file).
+    /// The code each excerpt window `(document, sha256, a, b)` names: the linked
+    /// mentions inside it whose definition is in this project, as (mention, path
+    /// of the definition's file), by window.
     pub fn code_named_in(
         &self,
-        document: &str,
-        sha256: &str,
-        a: usize,
-        b: usize,
-    ) -> Result<Vec<(String, String)>> {
+        windows: &[(&str, &str, usize, usize)],
+    ) -> Result<Vec<Vec<(String, String)>>> {
+        let spans: Vec<(&str, usize, usize)> =
+            windows.iter().map(|(id, _, a, b)| (*id, *a, *b)).collect();
         Ok(self
-            .mentions_in(document, a, b)?
+            .mentions_in(&spans)?
             .into_iter()
-            .filter(|link| {
-                link.document_sha256 == sha256
-                    && link.target_repository == self.repository
-                    && !link.relpath.is_empty()
+            .zip(windows)
+            .map(|(found, (_, sha256, _, _))| {
+                found
+                    .into_iter()
+                    .filter(|link| {
+                        link.document_sha256 == *sha256
+                            && link.target_repository == self.repository
+                            && !link.relpath.is_empty()
+                    })
+                    .map(|link| (link.mention, link.relpath))
+                    .collect()
             })
-            .map(|link| (link.mention, link.relpath))
             .collect())
     }
-    fn links(&self, sql: &str, arguments: impl crate::db::Params) -> Result<Vec<Link>> {
-        let found = rows(self.db, sql, arguments)?;
-        Ok(found
-            .into_iter()
-            .map(|row| {
-                let number = |key: &str| row[key].as_u64().and_then(|n| usize::try_from(n).ok());
-                Link {
-                    project: s(&row, "repository_id").to_string(),
-                    document_id: s(&row, "document_id").to_string(),
-                    document_sha256: s(&row, "document_sha256").to_string(),
-                    source_kind: s(&row, "source_kind").to_string(),
-                    byte_start: number("byte_start").unwrap_or(0),
-                    byte_end: number("byte_end").unwrap_or(0),
-                    mention: s(&row, "mention").to_string(),
-                    mark: s(&row, "mark").to_string(),
-                    target_repository: s(&row, "target_repository_id").to_string(),
-                    stable_id: row["stable_id"].clone(),
-                    relpath: s(&row, "target_relpath").to_string(),
-                    target_sha256: s(&row, "target_sha256").to_string(),
-                    target_start: number("target_start"),
-                    target_end: number("target_end"),
-                    target: serde_json::from_str(s(&row, "target")).unwrap_or(Value::Null),
-                    rung: s(&row, "rung").to_string(),
-                    producer: s(&row, "producer").to_string(),
-                }
+    fn windows(spans: &[(&str, usize, usize)]) -> Vec<ByteWindow> {
+        spans
+            .iter()
+            .map(|(key, a, b)| ByteWindow {
+                key: key.to_string(),
+                from: *a as i64,
+                to: *b as i64,
             })
-            .collect())
+            .collect()
+    }
+    fn lifted(found: Vec<Vec<LinkRow>>) -> Vec<Vec<Link>> {
+        found
+            .into_iter()
+            .map(|row| row.into_iter().map(link_of).collect())
+            .collect()
     }
     /// The store this lookup reads (the `symbol_links` step reads it too).
     pub fn db(&self) -> &'a Connection {
@@ -2530,80 +2379,101 @@ impl<'a> Lookup<'a> {
     pub fn repository(&self) -> &str {
         &self.repository
     }
-    /// Linked mentions inside `[a, b)` of one of the project's documents.
-    fn mentions_in(&self, document: &str, a: usize, b: usize) -> Result<Vec<Link>> {
-        self.links(
-            "SELECT * FROM gf_doc_links WHERE repository_id=?1 AND document_id=?2 AND state='linked' \
-             AND byte_start>=?3 AND byte_end<=?4 AND producer IN (SELECT value FROM json_each(?5)) \
-             ORDER BY byte_start,id",
-            params![self.repository, document, a as i64, b as i64, self.producers],
-        )
+    /// Linked mentions inside each `[a, b)` of one of the project's documents.
+    fn mentions_in(&self, windows: &[(&str, usize, usize)]) -> Result<Vec<Vec<Link>>> {
+        Ok(Self::lifted(self.db.mentions_in(
+            &self.repository,
+            &Self::windows(windows),
+            &self.producers,
+        )?))
     }
     /// The project's own documents' linked mentions of definitions whose
-    /// window in `relpath` overlaps `[a, b)`.
-    fn mentions_of(&self, relpath: &str, a: usize, b: usize) -> Result<Vec<Link>> {
-        self.links(
-            "SELECT * FROM gf_doc_links WHERE target_repository_id=?1 AND target_relpath=?2 AND state='linked' \
-             AND repository_id=?1 AND target_start<?4 AND target_end>?3 \
-             AND producer IN (SELECT value FROM json_each(?5)) ORDER BY document_id,byte_start,id",
-            params![self.repository, relpath, a as i64, b as i64, self.producers],
-        )
+    /// window in each `relpath` overlaps `[a, b)`.
+    fn mentions_of(&self, windows: &[(&str, usize, usize)]) -> Result<Vec<Vec<Link>>> {
+        Ok(Self::lifted(self.db.mentions_of(
+            &self.repository,
+            &Self::windows(windows),
+            &self.producers,
+        )?))
     }
-    /// The flagged mentions ([`crate::doc_stale`]) inside `[a, b)` of the
-    /// project's `document` at its bytes `sha256` whose baseline definition
-    /// is in this project (a flag about another project's code is not said
-    /// here), as recall's note names them.
+    /// The flagged mentions ([`crate::doc_stale`]) inside each window
+    /// `(document, sha256, a, b)` of the project's documents at their bytes
+    /// whose baseline definition is in this project (a flag about another
+    /// project's code is not said here), as recall's note names them.
     pub fn stale_in(
         &self,
-        document: &str,
-        sha256: &str,
-        a: usize,
-        b: usize,
-    ) -> Result<Vec<crate::doc_stale::Flagged>> {
-        let found = rows(
-            self.db,
-            "SELECT mention,state,stale,baseline,target_repository_id,target_relpath FROM gf_doc_links \
-             WHERE repository_id=?1 AND document_id=?2 AND document_sha256=?3 AND stale IS NOT NULL \
-             AND producer=?4 AND byte_start>=?5 AND byte_end<=?6 ORDER BY byte_start,id",
-            params![
-                self.repository,
-                document,
-                sha256,
-                PRODUCER,
-                a as i64,
-                b as i64
-            ],
-        )?;
-        Ok(found
+        windows: &[(&str, &str, usize, usize)],
+    ) -> Result<Vec<Vec<crate::doc_stale::Flagged>>> {
+        let asked: Vec<FlaggedWindow> = windows
             .iter()
-            .filter_map(|row| {
-                let flag = crate::doc_stale::view(row)?;
-                let was = flag["was"]["repository_id"]
-                    .as_str()
-                    .unwrap_or(&self.repository);
-                if was != self.repository {
-                    return None;
-                }
-                let relpath = (s(row, "state") == "linked"
-                    && s(row, "target_repository_id") == self.repository)
-                    .then(|| s(row, "target_relpath").to_string())
-                    .filter(|path| !path.is_empty());
-                Some(crate::doc_stale::Flagged {
-                    mention: s(row, "mention").to_string(),
-                    state: s(&flag, "state").to_string(),
-                    relpath,
-                })
+            .map(|(document, sha, a, b)| FlaggedWindow {
+                document: document.to_string(),
+                sha: sha.to_string(),
+                from: *a as i64,
+                to: *b as i64,
+            })
+            .collect();
+        Ok(self
+            .db
+            .flagged_in(&self.repository, &asked, PRODUCER)?
+            .iter()
+            .map(|found| {
+                found
+                    .iter()
+                    .map(link_value)
+                    .filter_map(|row| {
+                        let flag = crate::doc_stale::view(&row)?;
+                        let was = flag["was"]["repository_id"]
+                            .as_str()
+                            .unwrap_or(&self.repository);
+                        if was != self.repository {
+                            return None;
+                        }
+                        let relpath = (s(&row, "state") == "linked"
+                            && s(&row, "target_repository_id") == self.repository)
+                            .then(|| s(&row, "target_relpath").to_string())
+                            .filter(|path| !path.is_empty());
+                        Some(crate::doc_stale::Flagged {
+                            mention: s(&row, "mention").to_string(),
+                            state: s(&flag, "state").to_string(),
+                            relpath,
+                        })
+                    })
+                    .collect()
             })
             .collect())
     }
-    /// Whether the links of `document` were computed for its current bytes.
-    fn computed_for(&self, document: &str, sha: &str) -> Result<bool> {
-        Ok(one(
-            self.db,
-            "SELECT 1 AS yes FROM gf_doc_link_sources WHERE repository_id=? AND document_id=? AND document_sha256=?",
-            params![self.repository, document, sha],
-        )?
-        .is_some())
+    /// For each `(document, sha256)`, whether the links of the document were
+    /// computed for those bytes.
+    fn computed_for(&self, documents: &[(&str, &str)]) -> Result<Vec<bool>> {
+        let asked: Vec<(String, String)> = documents
+            .iter()
+            .map(|(document, sha)| (document.to_string(), sha.to_string()))
+            .collect();
+        Ok(self.db.link_sources_computed(&self.repository, &asked)?)
+    }
+}
+
+fn link_of(row: LinkRow) -> Link {
+    let number = |n: Option<i64>| n.and_then(|n| usize::try_from(n).ok());
+    Link {
+        project: row.repository_id,
+        document_id: row.document_id,
+        document_sha256: row.document_sha256,
+        source_kind: row.source_kind,
+        byte_start: number(Some(row.byte_start)).unwrap_or(0),
+        byte_end: number(Some(row.byte_end)).unwrap_or(0),
+        mention: row.mention,
+        mark: row.mark,
+        target_repository: row.target_repository_id.unwrap_or_default(),
+        stable_id: row.stable_id.map_or(Value::Null, Value::String),
+        relpath: row.target_relpath.unwrap_or_default(),
+        target_sha256: row.target_sha256.unwrap_or_default(),
+        target_start: number(row.target_start),
+        target_end: number(row.target_end),
+        target: serde_json::from_str(&row.target).unwrap_or(Value::Null),
+        rung: row.rung,
+        producer: row.producer,
     }
 }
 
@@ -2743,31 +2613,74 @@ pub fn lift(
     let mut withheld_connector = 0usize;
     let mut covered = 0usize;
     let mut unlinked = BTreeSet::new();
-    'hits: for hit in selected {
+    let mut windows: Vec<(&Value, &str, usize, usize, &Value)> = Vec::new();
+    for hit in selected {
         let source = &hit["source"];
         let id = s(source, "id");
         let (Some(a), Some(b)) = (source["byte_start"].as_u64(), source["byte_end"].as_u64())
         else {
             continue;
         };
-        let (a, b) = (a as usize, b as usize);
         let Some(document) = documents.get(id) else {
             continue;
         };
+        windows.push((hit, id, a as usize, b as usize, document));
+    }
+    let followed: Vec<usize> = (0..windows.len())
+        .filter(|&i| options.follows(s(windows[i].4, "source_kind")))
+        .collect();
+    let readable = linkable(
+        lookup.db,
+        &followed
+            .iter()
+            .map(|&i| (windows[i].1, sdk_session(windows[i].4)))
+            .collect::<Vec<_>>(),
+    )?;
+    let to_check: Vec<usize> = followed
+        .iter()
+        .zip(&readable)
+        .filter(|(_, readable)| **readable)
+        .map(|(&i, _)| i)
+        .collect();
+    let computed = lookup.computed_for(
+        &to_check
+            .iter()
+            .map(|&i| (windows[i].1, s(windows[i].4, "sha256")))
+            .collect::<Vec<_>>(),
+    )?;
+    for (&i, computed) in to_check.iter().zip(computed) {
+        if !computed {
+            unlinked.insert(windows[i].1.to_string());
+        }
+    }
+    let spans: Vec<(&str, usize, usize)> = windows.iter().map(|w| (w.1, w.2, w.3)).collect();
+    let in_documents = lookup.mentions_in(&spans)?;
+    let code_windows: Vec<usize> = (0..windows.len())
+        .filter(|&i| {
+            windows[i]
+                .1
+                .strip_prefix("file:")
+                .is_some_and(|path| format_of(path).is_none())
+        })
+        .collect();
+    let in_code = lookup.mentions_of(
+        &code_windows
+            .iter()
+            .map(|&i| {
+                (
+                    windows[i].1.trim_start_matches("file:"),
+                    windows[i].2,
+                    windows[i].3,
+                )
+            })
+            .collect::<Vec<_>>(),
+    )?;
+    let mut in_code: HashMap<usize, Vec<Link>> = code_windows.into_iter().zip(in_code).collect();
+    'hits: for (index, (hit, _, _, _, document)) in windows.iter().enumerate() {
         let sha = s(document, "sha256");
         let from = s(hit, "identity");
-        let relpath = id.strip_prefix("file:");
-        // A document window whose links would be followed but are not
-        // computed for these bytes yet: the `link` job has not run since it
-        // changed.
-        if options.follows(s(document, "source_kind"))
-            && linkable(lookup.db, id, sdk_session(document))?
-            && !lookup.computed_for(id, sha)?
-        {
-            unlinked.insert(id.to_string());
-        }
         // A document window: the definitions its mentions name.
-        for link in lookup.mentions_in(id, a, b)? {
+        for link in &in_documents[index] {
             // A link into another project is neither followed nor counted
             // here: whether the reader may read that project is the
             // workspace scope's question.
@@ -2814,10 +2727,10 @@ pub fn lift(
         }
         // A code window: the project's document passages naming a
         // definition inside it.
-        let Some(relpath) = relpath.filter(|path| format_of(path).is_none()) else {
+        let Some(mentions) = in_code.remove(&index) else {
             continue;
         };
-        for link in lookup.mentions_of(relpath, a, b)? {
+        for link in mentions {
             // Only documents in the reader's snapshot count, so a link from
             // a document the reader may not read leaves no trace.
             let Some(mentioning) = documents.get(link.document_id.as_str()) else {
@@ -2962,7 +2875,7 @@ pub fn linked_mentions(
     readable
         .documents
         .insert(project.to_string(), Some(listing(documents)));
-    let producers = json!(producers()).to_string();
+    let producers = producer_names();
     Ok(
         coverage(db, project, &mut readable, &producers)?["coverage"]["total"]["linked"]
             .as_u64()
@@ -2994,13 +2907,14 @@ impl<'a> Readable<'a> {
         if let Some(known) = self.projects.get(project) {
             return Ok(*known);
         }
-        let known = one(
-            self.db,
-            "SELECT 1 AS yes FROM repo_projects WHERE id=? AND workspace_id=?",
-            params![project, self.p.workspace],
-        )?
-        .is_some()
-            && graph_projection::repo_readable(self.db, self.p, project)?;
+        let member = self.db.project_in_workspace(project, &self.p.workspace)?;
+        self.readable(project, member)
+    }
+    fn readable(&mut self, project: &str, member: bool) -> Result<bool> {
+        if let Some(known) = self.projects.get(project) {
+            return Ok(*known);
+        }
+        let known = member && graph_projection::repo_readable(self.db, self.p, project)?;
         self.projects.insert(project.to_string(), known);
         Ok(known)
     }
@@ -3016,13 +2930,8 @@ impl<'a> Readable<'a> {
         }
         let scratch = graph_projection::pr_scratch_projects(self.db, &self.p.workspace)?;
         let mut every = true;
-        for row in rows(
-            self.db,
-            "SELECT id FROM repo_projects WHERE workspace_id=?",
-            [&self.p.workspace],
-        )? {
-            let id = s(&row, "id");
-            if !scratch.contains(id) && !self.project(id)? {
+        for id in self.db.workspace_projects(&self.p.workspace)? {
+            if !scratch.contains(&id) && !self.readable(&id, true)? {
                 every = false;
                 break;
             }
@@ -3100,26 +3009,6 @@ fn stale_flag(
     Ok(visible.then_some(flag))
 }
 
-/// The text of a document the reader may read, for line numbers.
-fn document_text(db: &Connection, project: &str, document: &str, sha: &str) -> Result<String> {
-    let found = if document.starts_with("file:") {
-        object(db, project, sha)?
-    } else {
-        let mut parts = document.splitn(3, ':');
-        let (_, connector, id) = (parts.next(), parts.next(), parts.next());
-        match (connector, id) {
-            (Some(connector), Some(id)) => one(
-                db,
-                "SELECT content FROM am_connector_docs WHERE connector_id=? AND id=? AND sha256=?",
-                params![connector, id, sha],
-            )?
-            .map(|row| s(&row, "content").to_string()),
-            _ => None,
-        }
-    };
-    Ok(found.unwrap_or_default())
-}
-
 /// The project's flagged mentions ([`crate::doc_stale`]) in the documents
 /// the reader may read now, at most `limit`: each with its document, line,
 /// flag and, for a changed definition, where it is now. Rows computed for
@@ -3130,33 +3019,40 @@ fn stale_listing(
     readable: &mut Readable<'_>,
     limit: usize,
 ) -> Result<Value> {
-    let mut out = Vec::new();
-    let mut total = 0usize;
-    let mut texts: HashMap<String, String> = HashMap::new();
-    for link in rows(
-        db,
-        "SELECT * FROM gf_doc_links WHERE repository_id=? AND stale IS NOT NULL AND producer=? \
-         ORDER BY document_id,byte_start,id",
-        params![project, PRODUCER],
-    )? {
-        let document = s(&link, "document_id").to_string();
-        let Some(listed) = readable.document(project, &document)? else {
+    let mut shown: Vec<(Value, Listed, &'static str, Value)> = Vec::new();
+    for row in db.flagged_links(project, PRODUCER)? {
+        let link = link_value(&row);
+        let Some(listed) = readable.document(project, &row.document_id)? else {
             continue;
         };
-        if listed.sha != s(&link, "document_sha256") {
+        if listed.sha != row.document_sha256 {
             continue;
         }
         let state = readable.state(&link)?;
         let Some(flag) = stale_flag(readable, project, &link, state)? else {
             continue;
         };
-        if !texts.contains_key(&document) {
-            let text = document_text(db, project, &document, &listed.sha)?;
-            texts.insert(document.clone(), text);
-        }
+        shown.push((link, listed, state, flag));
+    }
+    let wanted: Vec<TextRef> = shown
+        .iter()
+        .map(|(link, listed, ..)| TextRef {
+            project: project.to_string(),
+            document: s(link, "document_id").to_string(),
+            sha: Some(listed.sha.clone()),
+        })
+        .collect();
+    let texts = db.document_texts(&wanted)?;
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    for (link, _, state, flag) in shown {
+        let document = s(&link, "document_id").to_string();
+        let text = texts
+            .get(&(project.to_string(), document.clone()))
+            .map_or("", String::as_str);
         // A `graphicle wiki` article kept in a synced folder is not a doc
         // of the project: `wiki check` reports its own staleness.
-        if crate::project_wiki::is_article(&texts[&document]) {
+        if crate::project_wiki::is_article(text) {
             continue;
         }
         total += 1;
@@ -3165,7 +3061,7 @@ fn stale_listing(
         }
         let at = link["byte_start"].as_u64().unwrap_or(0) as usize;
         let mut item = json!({"document_id":document,"source_kind":link["source_kind"],
-            "mention":link["mention"],"line":line_of(&texts[&document], at),
+            "mention":link["mention"],"line":line_of(text, at),
             "byte_start":link["byte_start"],"byte_end":link["byte_end"],
             "state":flag["state"],"since":flag["since"],"was":flag["was"]});
         if state == "linked" {
@@ -3210,41 +3106,49 @@ pub fn passages_naming(
     chars: usize,
 ) -> Result<Vec<Value>> {
     let heads = crate::store::heads(db, project)?;
+    let named: Vec<LinkRow> = db
+        .file_links_into_project(project, PRODUCER)?
+        .into_iter()
+        .filter(|link| {
+            let path = link.document_id.trim_start_matches("file:");
+            link.stable_id
+                .as_ref()
+                .is_some_and(|stable| stable_ids.contains(stable))
+                && heads.get(path) == Some(&link.document_sha256)
+        })
+        .collect();
+    let mut seen_documents = BTreeSet::new();
+    let wanted: Vec<TextRef> = named
+        .iter()
+        .filter(|link| seen_documents.insert(link.document_id.as_str()))
+        .map(|link| TextRef {
+            project: project.to_string(),
+            document: link.document_id.clone(),
+            sha: Some(link.document_sha256.clone()),
+        })
+        .collect();
+    let texts = db.document_texts(&wanted)?;
     let mut out: Vec<Value> = Vec::new();
-    let mut texts: HashMap<String, Option<String>> = HashMap::new();
     let mut seen: HashMap<(String, usize), usize> = HashMap::new();
-    for link in rows(
-        db,
-        "SELECT document_id,document_sha256,byte_start,mention,stable_id,stale FROM gf_doc_links \
-         WHERE repository_id=?1 AND state='linked' AND producer=?2 AND target_repository_id=?1 \
-         AND document_id LIKE 'file:%' ORDER BY document_id,byte_start,id",
-        params![project, PRODUCER],
-    )? {
-        if !stable_ids.contains(s(&link, "stable_id")) {
-            continue;
-        }
-        let document = s(&link, "document_id").to_string();
+    for link in named {
+        let document = link.document_id.clone();
         let path = document.trim_start_matches("file:").to_string();
-        let sha = s(&link, "document_sha256").to_string();
-        if heads.get(&path) != Some(&sha) {
-            continue;
-        }
-        if !texts.contains_key(&document) {
-            texts.insert(document.clone(), object(db, project, &sha)?);
-        }
-        let Some(content) = texts[&document].as_deref() else {
+        let Some(content) = texts
+            .get(&(project.to_string(), document.clone()))
+            .map(String::as_str)
+        else {
             continue;
         };
         if crate::project_wiki::is_article(content) {
             continue;
         }
-        let at = link["byte_start"].as_u64().unwrap_or(0) as usize;
+        let at = link.byte_start.max(0) as usize;
         let spans = crate::doc_stale::passages(content);
         let Some((a, b)) = crate::doc_stale::passage_at(&spans, at) else {
             continue;
         };
-        let mention = s(&link, "mention").to_string();
-        let stale = link["stale"].as_str().is_some_and(|v| !v.is_empty());
+        let mention = link.mention.clone();
+        let stale = link.stale.as_deref().is_some_and(|v| !v.is_empty());
         if let Some(&i) = seen.get(&(document.clone(), a)) {
             let item = &mut out[i];
             if let Some(list) = item["mentions"].as_array_mut()
@@ -3290,7 +3194,7 @@ pub fn read(store: &Store, workspace: &str, token: &str, args: &Value) -> Result
         let repository = crate::store::repo(db, p, crate::string(args, "repository_id", 100)?)?;
         let project = s(&repository, "id").to_string();
         let mut readable = Readable::new(db, p);
-        let producers = json!(producers()).to_string();
+        let producers = producer_names();
         let limit = crate::integer(args, "limit", 200, 2000)?.max(1);
         match args.get("stale") {
             None | Some(Value::Null) | Some(Value::Bool(false)) => {}
@@ -3302,7 +3206,9 @@ pub fn read(store: &Store, workspace: &str, token: &str, args: &Value) -> Result
                 .as_str()
                 .filter(|v| !v.is_empty() && v.len() <= 200)
                 .ok_or_else(|| Error::bad("stable_id must be 1–200 bytes"))?;
-            let out = naming(&mut readable, &project, stable, &producers, limit)?;
+            let out = naming(&mut readable, &project, &[stable.to_string()], &producers, limit)?
+                .remove(stable)
+                .unwrap_or_default();
             return Ok(json!({"repository_id":project,"stable_id":stable,"documents":out,"rules":RULES}));
         }
         if let Some(document) = args.get("document_id").filter(|v| !v.is_null()) {
@@ -3315,12 +3221,8 @@ pub fn read(store: &Store, workspace: &str, token: &str, args: &Value) -> Result
                 .ok_or_else(|| Error::bad("Source unavailable"))?;
             let mut out = Vec::new();
             let mut pending = false;
-            for link in rows(
-                db,
-                "SELECT * FROM gf_doc_links WHERE repository_id=? AND document_id=? \
-                 AND producer IN (SELECT value FROM json_each(?)) ORDER BY byte_start,id",
-                params![project, document, producers],
-            )? {
+            for row in db.document_links(&project, document, &producers)? {
+                let link = link_value(&row);
                 if s(&link, "document_sha256") != listed.sha {
                     pending = true;
                     continue;
@@ -3346,13 +3248,12 @@ pub fn read(store: &Store, workspace: &str, token: &str, args: &Value) -> Result
             }
             // Pending: rows for other bytes, or a document the job reads that
             // it has not read at these bytes yet.
-            let computed = one(
-                db,
-                "SELECT 1 AS yes FROM gf_doc_link_sources WHERE repository_id=? AND document_id=? AND document_sha256=?",
-                params![project, document, listed.sha],
-            )?
-            .is_some();
-            let pending = pending || (!computed && linkable(db, document, listed.session)?);
+            let computed = db.link_sources_computed(
+                &project,
+                &[(document.to_string(), listed.sha.clone())],
+            )?[0];
+            let pending =
+                pending || (!computed && linkable(db, &[(document, listed.session)])?[0]);
             return Ok(json!({"repository_id":project,"document_id":document,"mentions":out,
                 "pending":pending,"rules":RULES}));
         }
@@ -3379,14 +3280,14 @@ pub fn documents_naming(
 /// once for all of them, not once per definition.
 pub struct Naming<'a> {
     readable: Readable<'a>,
-    producers: String,
+    producers: Vec<String>,
 }
 
 impl<'a> Naming<'a> {
     pub fn new(db: &'a Connection, p: &'a Principal) -> Self {
         Self {
             readable: Readable::new(db, p),
-            producers: json!(producers()).to_string(),
+            producers: producer_names(),
         }
     }
     /// Use `documents`, the project's documents as `memory::documents` gives
@@ -3401,24 +3302,33 @@ impl<'a> Naming<'a> {
     /// The documents that mention `stable` of `project`, as
     /// [`documents_naming`].
     pub fn documents(&mut self, project: &str, stable: &str, limit: usize) -> Result<Vec<Value>> {
-        naming(&mut self.readable, project, stable, &self.producers, limit)
+        Ok(self
+            .documents_for(project, &[stable.to_string()], limit)?
+            .remove(stable)
+            .unwrap_or_default())
+    }
+    /// The documents that mention each of `stables` of `project`, at most
+    /// `limit` for each.
+    pub fn documents_for(
+        &mut self,
+        project: &str,
+        stables: &[String],
+        limit: usize,
+    ) -> Result<HashMap<String, Vec<Value>>> {
+        naming(&mut self.readable, project, stables, &self.producers, limit)
     }
 }
 
 fn naming(
     readable: &mut Readable<'_>,
     project: &str,
-    stable: &str,
-    producers: &str,
+    stables: &[String],
+    producers: &[String],
     limit: usize,
-) -> Result<Vec<Value>> {
-    let mut out = Vec::new();
-    for link in rows(
-        readable.db,
-        "SELECT * FROM gf_doc_links WHERE target_repository_id=? AND stable_id=? AND state='linked' \
-         AND producer IN (SELECT value FROM json_each(?)) ORDER BY repository_id,document_id,byte_start,id",
-        params![project, stable, producers],
-    )? {
+) -> Result<HashMap<String, Vec<Value>>> {
+    let mut out: HashMap<String, Vec<Value>> = HashMap::new();
+    for row in readable.db.links_naming(project, stables, producers)? {
+        let link = link_value(&row);
         let document = s(&link, "document_id");
         if readable
             .document(s(&link, "repository_id"), document)?
@@ -3427,8 +3337,9 @@ fn naming(
         {
             continue;
         }
-        if out.len() < limit {
-            out.push(json!({"repository_id":link["repository_id"],"document_id":document,
+        let found = out.entry(s(&link, "stable_id").to_string()).or_default();
+        if found.len() < limit {
+            found.push(json!({"repository_id":link["repository_id"],"document_id":document,
                 "source_kind":link["source_kind"],"byte_start":link["byte_start"],"byte_end":link["byte_end"],
                 "mention":link["mention"],"mark":link["mark"],"rung":link["rung"],"producer":link["producer"],
                 "scope":link["scope"],"target_relpath":link["target_relpath"]}));
@@ -3441,7 +3352,7 @@ fn coverage(
     db: &Connection,
     project: &str,
     readable: &mut Readable<'_>,
-    producers: &str,
+    producers: &[String],
 ) -> Result<Value> {
     let mut kinds: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     let bump = |kinds: &mut BTreeMap<String, Map<String, Value>>, kind: &str, key: &str, n: u64| {
@@ -3454,22 +3365,18 @@ fn coverage(
     let mut pending = 0u64;
     let mut read: HashSet<String> = HashSet::new();
     let mut computed: HashMap<String, String> = HashMap::new();
-    for source in rows(
-        db,
-        "SELECT document_id,source_kind,document_sha256,counts FROM gf_doc_link_sources WHERE repository_id=?",
-        [project],
-    )? {
-        let document = s(&source, "document_id").to_string();
+    for source in db.link_sources(&[project.to_string()])? {
+        let document = source.document_id.clone();
         read.insert(document.clone());
         let Some(found) = listed.get(&document) else {
             continue;
         };
-        if found.sha != s(&source, "document_sha256") {
+        if found.sha != source.document_sha256 {
             pending += 1;
             continue;
         }
-        let counts: Value = serde_json::from_str(s(&source, "counts")).unwrap_or(Value::Null);
-        let kind = s(&source, "source_kind").to_string();
+        let counts: Value = serde_json::from_str(&source.counts).unwrap_or(Value::Null);
+        let kind = source.source_kind.clone();
         bump(&mut kinds, &kind, "documents", 1);
         bump(
             &mut kinds,
@@ -3481,14 +3388,7 @@ fn coverage(
     }
     // Documents the job reads that it has not read yet ([`linkable`], with
     // the project's agent-session connectors read once).
-    let sessions: HashSet<String> = rows(
-        db,
-        "SELECT id FROM am_connectors WHERE repository_id=? AND kind='jsonl' AND name=?",
-        params![project, crate::capture::CONNECTOR_NAME],
-    )?
-    .iter()
-    .map(|row| s(row, "id").to_string())
-    .collect();
+    let sessions = db.connectors_named(project, "jsonl", crate::capture::CONNECTOR_NAME)?;
     for (document, found) in listed.iter().filter(|(id, _)| !read.contains(*id)) {
         let unread = match document.strip_prefix("file:") {
             Some(path) => format_of(path).is_some(),
@@ -3504,12 +3404,8 @@ fn coverage(
     }
     let mut mentions: HashMap<String, u64> = HashMap::new();
     let mut rungs: BTreeMap<String, u64> = BTreeMap::new();
-    for link in rows(
-        db,
-        "SELECT document_id,document_sha256,state,scope,target_repository_id,rung,stale,baseline FROM gf_doc_links \
-         WHERE repository_id=? AND producer IN (SELECT value FROM json_each(?))",
-        params![project, producers],
-    )? {
+    for row in db.project_links(project, producers)? {
+        let link = link_value(&row);
         let document = s(&link, "document_id");
         let Some(kind) = computed.get(document) else {
             continue;

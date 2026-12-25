@@ -1,11 +1,9 @@
 //! Authorization-code connections with one-use state, PKCE and encrypted tokens.
-use crate::db::params;
-use crate::{
-    Error, Result, digest, id, local, model, now,
-    store::{Store, authorize_hash, one, rows, s},
-    string,
-};
+use crate::{Error, Result, digest, id, local, model, now, store::{Store, read_scope}, string};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use graphicle_store::secrets::{
+    Authority, NewAccount, OAuthAccount, OAuthStore, PendingConnection, RotatedTokens, SecretStore,
+};
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,6 +21,16 @@ pub struct Provider {
     pub scopes: Vec<String>,
     #[serde(default)]
     pub pkce: bool,
+}
+fn account_summary(account: &OAuthAccount) -> Value {
+    json!({"id":account.id,"provider":account.provider,"external_id":account.external_id,"email":account.email,"display_name":account.display_name,"expires_at":account.expires_at,"scopes":account.scopes,"state":account.state})
+}
+fn expiring(account: &OAuthAccount) -> bool {
+    account
+        .expires_at
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|at| at < chrono::Utc::now() + chrono::Duration::seconds(60))
 }
 fn providers(store: &Store, workspace: &str) -> Result<BTreeMap<String, Provider>> {
     let path = store.directory.join(format!("oauth-{workspace}.json"));
@@ -67,7 +75,7 @@ fn validate(name: &str, p: &Provider) -> Result<()> {
     Ok(())
 }
 pub fn configure(store: &Store, workspace: &str, capability: &str, args: &Value) -> Result<Value> {
-    store.authorized(workspace, capability, "admin", |_, _| Ok(()))?;
+    store.write_as(&read_scope(workspace, capability, "admin"), |_, _| Ok(()))?;
     let name = string(args, "provider", 20)?;
     let config: Provider = serde_json::from_value(args["config"].clone())?;
     validate(name, &config)?;
@@ -84,10 +92,20 @@ pub fn configure(store: &Store, workspace: &str, capability: &str, args: &Value)
     Ok(json!({"configured":name}))
 }
 pub fn status(store: &Store, workspace: &str, capability: &str) -> Result<Value> {
-    store.authorized(workspace,capability,"read",|db,p|{
-        let accounts=if p.permits("admin"){rows(db,"SELECT id,provider,external_id,email,display_name,expires_at,scopes,state FROM am_oauth_accounts WHERE workspace_id=? ORDER BY display_name",[workspace])?}else{vec![]};
-        Ok(json!({"providers":providers(store,workspace)?.keys().collect::<Vec<_>>(),"accounts":accounts}))
-    })
+    let admin = store.write_as(&read_scope(workspace, capability, "read"), |_, p| Ok(p.permits("admin")))?;
+    let accounts = if admin {
+        store
+            .vault()
+            .accounts(workspace)?
+            .iter()
+            .map(account_summary)
+            .collect()
+    } else {
+        vec![]
+    };
+    Ok(
+        json!({"providers":providers(store,workspace)?.keys().collect::<Vec<_>>(),"accounts":accounts}),
+    )
 }
 pub fn start(
     store: &Store,
@@ -96,7 +114,7 @@ pub fn start(
     name: &str,
     redirect: &str,
 ) -> Result<Value> {
-    let principal = store.authorized(workspace, capability, "admin", |_, p| Ok(p.clone()))?;
+    let principal = store.write_as(&read_scope(workspace, capability, "admin"), |_, p| Ok(p.clone()))?;
     let all = providers(store, workspace)?;
     let config = all
         .get(name)
@@ -115,13 +133,24 @@ pub fn start(
     let secret = store.save_secret(workspace, &format!("oauth-verifier:{state_hash}"), &binding)?;
     let expires = (chrono::Utc::now() + chrono::Duration::minutes(10))
         .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-    store.transaction(|db|{
-        authorize_hash(db,workspace,&principal.hash,"admin")?;
-        db.execute("DELETE FROM am_secrets WHERE id IN (SELECT verifier_secret FROM am_oauth_pending WHERE workspace_id=? AND (expires_at<? OR used=1))",params![workspace,now()])?;
-        let count:i64=db.query_row("SELECT count(*) FROM am_oauth_pending WHERE workspace_id=?",[workspace],|r|r.get(0))?;
-        if count>=20{return Err(Error::bad("Too many pending connection requests; allow them to expire"));}
-        db.execute("INSERT INTO am_oauth_pending VALUES(?,?,?,?,?,?,?,0)",params![state_hash,workspace,principal.hash,name,redirect,secret,expires])?;Ok(())
-    })?;
+    let request = PendingConnection {
+        state_hash,
+        workspace: workspace.to_string(),
+        principal_hash: principal.hash.clone(),
+        provider: name.to_string(),
+        redirect_uri: redirect.to_string(),
+        verifier_secret: secret,
+        expires_at: expires.clone(),
+    };
+    let by = Authority {
+        principal_hash: principal.hash.clone(),
+        permission: "admin".into(),
+    };
+    if !store.vault().begin(&by, &request, &now(), 20)? {
+        return Err(Error::bad(
+            "Too many pending connection requests; allow them to expire",
+        ));
+    }
     let mut url = model::checked_url(&config.authorization_url)?;
     {
         let mut q = url.query_pairs_mut();
@@ -218,18 +247,16 @@ pub async fn callback(
         return Err(Error::bad("Invalid OAuth response"));
     }
     let state_hash = digest(&json!(state));
-    let pending=store.transaction(|db|{
-        let p=one(db,"SELECT * FROM am_oauth_pending WHERE state_hash=? AND provider=? AND used=0 AND expires_at>?",params![state_hash,name,now()])?.ok_or_else(||Error::bad("Connection request expired or was already used"))?;
-        authorize_hash(db,s(&p,"workspace_id"),s(&p,"principal_hash"),"admin")?;
-        db.execute("UPDATE am_oauth_pending SET used=1 WHERE state_hash=?",[&state_hash])?;Ok(p)
-    })?;
-    let workspace = s(&pending, "workspace_id");
+    let pending = store
+        .vault()
+        .take_pending("admin", &state_hash, name, &now())?
+        .ok_or_else(|| Error::bad("Connection request expired or was already used"))?;
+    let workspace = pending.workspace.as_str();
     let all = providers(store, workspace)?;
     let config = all
         .get(name)
         .ok_or_else(|| Error::bad("OAuth provider was removed"))?;
-    let bound: Value =
-        serde_json::from_str(&store.secret(workspace, s(&pending, "verifier_secret"))?)?;
+    let bound: Value = serde_json::from_str(&store.secret(workspace, &pending.verifier_secret)?)?;
     if bound["configuration"] != digest(&serde_json::to_value(config)?) {
         return Err(Error::conflict(
             "OAuth application changed; start a new connection",
@@ -239,7 +266,7 @@ pub async fn callback(
     let mut form = vec![
         ("grant_type".into(), "authorization_code".into()),
         ("code".into(), code.into()),
-        ("redirect_uri".into(), s(&pending, "redirect_uri").into()),
+        ("redirect_uri".into(), pending.redirect_uri.clone()),
     ];
     if config.pkce {
         form.push(("code_verifier".into(), verifier));
@@ -315,14 +342,29 @@ pub async fn callback(
                 .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
         });
     let identifier = id();
-    store.transaction(|db|{
-        let principal=authorize_hash(db,workspace,s(&pending,"principal_hash"),"admin")?;
-        db.execute("INSERT INTO am_oauth_accounts VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",params![identifier,workspace,name,external,email,display,token_secret,refresh_secret,expiry,token_metadata["scope"].as_str().unwrap_or(""),"active",now()])?;
-        db.execute("INSERT INTO am_provider_identities VALUES(?,?,?,?,?) ON CONFLICT(workspace_id,provider,external_id,credential_id) DO UPDATE SET verified_at=excluded.verified_at",params![workspace,name,external,principal.credential,now()])?;
-        db.execute("DELETE FROM am_oauth_pending WHERE state_hash=?",[&state_hash])?;
-        db.execute("DELETE FROM am_secrets WHERE id=?",[s(&pending,"verifier_secret")])?;
-        Ok(json!({"connected":true,"provider":name,"account_id":identifier,"display_name":display,"credential_ref":format!("oauth:{identifier}")}))
-    })
+    store.vault().connect(
+        &Authority {
+            principal_hash: pending.principal_hash.clone(),
+            permission: "admin".into(),
+        },
+        workspace,
+        &NewAccount {
+            id: identifier.clone(),
+            provider: name.to_string(),
+            external_id: external,
+            email: email.map(str::to_string),
+            display_name: display.clone(),
+            token_secret,
+            refresh_secret,
+            expires_at: expiry,
+            scopes: token_metadata["scope"].as_str().unwrap_or("").to_string(),
+        },
+        &pending,
+        &now(),
+    )?;
+    Ok(
+        json!({"connected":true,"provider":name,"account_id":identifier,"display_name":display,"credential_ref":format!("oauth:{identifier}")}),
+    )
 }
 pub async fn refresh(
     store: &Store,
@@ -331,7 +373,7 @@ pub async fn refresh(
     capability: &str,
     identifier: &str,
 ) -> Result<Value> {
-    let principal = store.authorized(workspace, capability, "admin", |_, p| Ok(p.hash.clone()))?;
+    let principal = store.write_as(&read_scope(workspace, capability, "admin"), |_, p| Ok(p.hash.clone()))?;
     refresh_as(store, client, workspace, &principal, "admin", identifier).await
 }
 async fn refresh_as(
@@ -342,19 +384,24 @@ async fn refresh_as(
     permission: &str,
     identifier: &str,
 ) -> Result<Value> {
-    let account = store.transaction(|db| {
-        authorize_hash(db, workspace, principal, permission)?;
-        one(
-            db,
-            "SELECT * FROM am_oauth_accounts WHERE workspace_id=? AND id=? AND state='active'",
-            params![workspace, identifier],
-        )?
-        .ok_or_else(|| Error::bad("Account unavailable"))
-    })?;
-    let name = s(&account, "provider");
+    let by = Authority {
+        principal_hash: principal.to_string(),
+        permission: permission.to_string(),
+    };
+    let account = store
+        .vault()
+        .account_as(&by, workspace, identifier)?
+        .ok_or_else(|| Error::bad("Account unavailable"))?;
+    let name = account.provider.as_str();
     let all = providers(store, workspace)?;
     let profile = profile_for(&all, name)?;
-    let refresh = store.secret(workspace, s(&account, "refresh_secret"))?;
+    let refresh = store.secret(
+        workspace,
+        account
+            .refresh_secret
+            .as_deref()
+            .ok_or_else(|| Error::bad("Stored credential is unavailable"))?,
+    )?;
     let response = exchange(
         client,
         store,
@@ -384,22 +431,33 @@ async fn refresh_as(
             (chrono::Utc::now() + chrono::Duration::seconds(n.min(31536000)))
                 .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
         });
-    let result=store.transaction(|db|{
-        authorize_hash(db,workspace,principal,permission)?;
-        let changed=db.execute("UPDATE am_oauth_accounts SET token_secret=?,refresh_secret=coalesce(?,refresh_secret),expires_at=?,updated_at=? WHERE workspace_id=? AND id=? AND state='active' AND token_secret=?",params![access,renewed,expires,now(),workspace,identifier,s(&account,"token_secret")])?;
-        if changed!=1{return Err(Error::conflict("Account changed while refreshing"));}
-        db.execute("DELETE FROM am_secrets WHERE id=?",[s(&account,"token_secret")])?;
-        if renewed.is_some(){db.execute("DELETE FROM am_secrets WHERE id=?",[s(&account,"refresh_secret")])?;}
-        Ok(json!({"refreshed":true,"expires_at":expires}))
-    });
+    let result = store
+        .vault()
+        .rotate(
+            &by,
+            workspace,
+            identifier,
+            &account.token_secret,
+            &RotatedTokens {
+                token_secret: access.clone(),
+                refresh_secret: renewed.clone(),
+                expires_at: expires.clone(),
+            },
+            &now(),
+        )
+        .map_err(Error::from)
+        .and_then(|rotated| {
+            if rotated {
+                Ok(json!({"refreshed":true,"expires_at":expires}))
+            } else {
+                Err(Error::conflict("Account changed while refreshing"))
+            }
+        });
     if result.is_err() {
-        store.transaction(|db| {
-            db.execute(
-                "DELETE FROM am_secrets WHERE id=? OR id=?",
-                params![access, renewed],
-            )?;
-            Ok(())
-        })?;
+        let fresh: Vec<&str> = std::iter::once(access.as_str())
+            .chain(renewed.as_deref())
+            .collect();
+        store.vault().delete(&fresh)?;
     }
     result
 }
@@ -416,20 +474,15 @@ pub(crate) async fn for_connector(
     reference: &str,
 ) -> Result<String> {
     if let Some(identifier) = reference.strip_prefix("oauth:") {
-        let account = store.transaction(|db| {
-            authorize_hash(db, &job.workspace, &job.principal_hash, "collect")?;
-            one(
-                db,
-                "SELECT * FROM am_oauth_accounts WHERE workspace_id=? AND id=? AND state='active'",
-                params![job.workspace, identifier],
-            )?
-            .ok_or_else(|| Error::bad("Connected account unavailable"))
-        })?;
-        let expiring = account["expires_at"]
-            .as_str()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .is_some_and(|at| at < chrono::Utc::now() + chrono::Duration::seconds(60));
-        if expiring {
+        let by = Authority {
+            principal_hash: job.principal_hash.clone(),
+            permission: "collect".into(),
+        };
+        let account = store
+            .vault()
+            .account_as(&by, &job.workspace, identifier)?
+            .ok_or_else(|| Error::bad("Connected account unavailable"))?;
+        if expiring(&account) {
             refresh_as(
                 store,
                 client,
@@ -449,16 +502,16 @@ pub fn disconnect(
     capability: &str,
     identifier: &str,
 ) -> Result<Value> {
-    store.authorized(workspace,capability,"admin",|db,_|{
-        let account=one(db,"SELECT * FROM am_oauth_accounts WHERE workspace_id=? AND id=?",params![workspace,identifier])?.ok_or_else(||Error::bad("Account unavailable"))?;
-        let reference=format!("oauth:{identifier}");
-        let projects=rows(db,"SELECT repository_id FROM am_connectors WHERE credential_env=? AND repository_id IN (SELECT id FROM repo_projects WHERE workspace_id=?)",params![reference,workspace])?;
-        db.execute("UPDATE am_connectors SET state='paused',last_sync=NULL,generation=generation+1 WHERE credential_env=? AND repository_id IN (SELECT id FROM repo_projects WHERE workspace_id=?)",params![reference,workspace])?;
-        db.execute("DELETE FROM am_oauth_accounts WHERE id=?",[identifier])?;
-        db.execute("DELETE FROM am_secrets WHERE id IN (?,?)",params![s(&account,"token_secret"),s(&account,"refresh_secret")])?;
-        for p in projects{db.execute("DELETE FROM am_model_cache WHERE repository_id=?",[s(&p,"repository_id")])?;crate::store::invalidate(db,s(&p,"repository_id"))?;}
-        Ok(json!({"disconnected":true,"provider_token_revoked":false}))
-    })
+    let repositories = store
+        .vault()
+        .disconnect(
+            &store.authority(capability, "admin")?,
+            workspace,
+            identifier,
+        )?
+        .ok_or_else(|| Error::bad("Account unavailable"))?;
+    let _ = &repositories;
+    Ok(json!({"disconnected":true,"provider_token_revoked":false}))
 }
 pub async fn resources(
     store: &Store,
@@ -468,14 +521,13 @@ pub async fn resources(
     args: &Value,
 ) -> Result<Value> {
     let account_id = string(args, "account_id", 100)?;
-    let account=store.authorized(workspace,token,"admin",|db,_|{
-        one(db,"SELECT * FROM am_oauth_accounts WHERE workspace_id=? AND id=? AND provider='atlassian' AND state='active'",params![workspace,account_id])?.ok_or_else(||Error::bad("Choose a connected Atlassian account"))
-    })?;
-    if account["expires_at"]
-        .as_str()
-        .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-        .is_some_and(|at| at < chrono::Utc::now() + chrono::Duration::seconds(60))
-    {
+    store.write_as(&read_scope(workspace, token, "admin"), |_, _| Ok(()))?;
+    let account = store
+        .vault()
+        .account(workspace, account_id, true)?
+        .filter(|account| account.provider == "atlassian")
+        .ok_or_else(|| Error::bad("Choose a connected Atlassian account"))?;
+    if expiring(&account) {
         refresh(store, client, workspace, token, account_id).await?;
     }
     let profiles = providers(store, workspace)?;
@@ -505,5 +557,5 @@ pub async fn resources(
             Ok(json!({"id":r["id"],"name":r["name"],"url":r["url"],"scopes":r["scopes"]}))
         })
         .collect::<Result<_>>()?;
-    store.authorized(workspace, token, "admin", |_, _| Ok(json!({"sites":sites})))
+    store.write_as(&read_scope(workspace, token, "admin"), |_, _| Ok(json!({"sites":sites})))
 }

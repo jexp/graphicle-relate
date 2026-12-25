@@ -5,80 +5,65 @@ use crate::{
     memory, model,
     store::{self, Principal, Store, authorize_hash, decode, one, repo, rows, s},
 };
+use graphicle_store::Precondition;
+use graphicle_store::StoreError;
+use graphicle_store::jobs::{JobExpect, JobQueue, LeaseFilter, OnlyJob};
+use graphicle_store::lifecycle::Lifecycle;
+use graphicle_store::ledger::{
+    CallLimits, CallReservation, ModelLedger, ReplyKey, ReserveRequest, Reserved, Settlement,
+};
+use graphicle_store_sql::job_admin;
+use graphicle_store_sql::jobs::{SqlJobs, Verdict};
+use graphicle_store_sql::ledger::SqlLedger;
 use serde_json::{Value, json};
 use std::sync::{
-    Arc, LazyLock,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
 
-// All work is serialized by repository unless both jobs explicitly opt into
-// independent observer sources. Prefix intersection is conservative: even a
-// newly ingested source cannot belong to both groups. Compare bytes, matching
-// Rust's starts_with: the JSON texts are compared, each without its closing
-// quote, which keeps the prefix relation of the strings themselves (JSON
-// escapes each character on its own) and holds NUL characters, which
-// PostgreSQL text cannot.
-const RUNNING_CONFLICT: &str = r#"
-EXISTS (
-    SELECT 1 FROM am_jobs r
-    WHERE r.repository_id=j.repository_id AND r.state='running'
-    AND NOT coalesce(
-        j.kind='observer_notes' AND r.kind='observer_notes'
-        AND json_type(j.payload,'$.parallel_sources')='true'
-        AND json_type(r.payload,'$.parallel_sources')='true'
-        AND json_type(j.payload,'$.include')='array'
-        AND json_type(r.payload,'$.include')='array'
-        AND json_array_length(j.payload,'$.include')>0
-        AND json_array_length(r.payload,'$.include')>0
-        AND NOT EXISTS (
-            SELECT 1 FROM json_each(j.payload,'$.include') a
-            CROSS JOIN json_each(r.payload,'$.include') b
-            WHERE starts_with(left(a.json, -1), left(b.json, -1))
-               OR starts_with(left(b.json, -1), left(a.json, -1))
-        ), false
-    )
-)"#;
+pub(crate) fn edge(error: StoreError) -> Error {
+    match error {
+        StoreError::Invalid(message)
+        | StoreError::NotFound(message)
+        | StoreError::Exhausted(message) => Error::bad(message),
+        StoreError::Conflict { kind } => Error::conflict(kind),
+        StoreError::Unavailable(message) => {
+            Error::bad(format!("Storage operation failed: {message}"))
+        }
+        other => other.into(),
+    }
+}
 
-/// [`RUNNING_CONFLICT`] for SQLite, which compares the values' bytes.
-const SQLITE_RUNNING_CONFLICT: &str = r#"
-EXISTS (
-    SELECT 1 FROM am_jobs r
-    WHERE r.repository_id=j.repository_id AND r.state='running'
-    AND NOT coalesce(
-        j.kind='observer_notes' AND r.kind='observer_notes'
-        AND json_type(j.payload,'$.parallel_sources')='true'
-        AND json_type(r.payload,'$.parallel_sources')='true'
-        AND json_type(j.payload,'$.include')='array'
-        AND json_type(r.payload,'$.include')='array'
-        AND json_array_length(j.payload,'$.include')>0
-        AND json_array_length(r.payload,'$.include')>0
-        AND NOT EXISTS (
-            SELECT 1 FROM json_each(j.payload,'$.include') a
-            CROSS JOIN json_each(r.payload,'$.include') b
-            WHERE substr(CAST(a.value AS BLOB),1,length(CAST(b.value AS BLOB)))=CAST(b.value AS BLOB)
-               OR substr(CAST(b.value AS BLOB),1,length(CAST(a.value AS BLOB)))=CAST(a.value AS BLOB)
-        ), 0
-    )
-)"#;
+pub(crate) fn leased_by(job: &Job) -> Precondition {
+    Precondition::LeaseToken(job.lease.clone())
+}
 
-/// The queries, `[SQLite, PostgreSQL]`.
-static READY_JOB_QUERY: LazyLock<[String; 2]> = LazyLock::new(|| {
-    [SQLITE_RUNNING_CONFLICT, RUNNING_CONFLICT].map(|conflict| format!(
-        "SELECT kind FROM am_jobs j WHERE j.state IN ('queued','retry') AND j.not_before<=?1 AND NOT {conflict} ORDER BY j.priority DESC,j.created_at LIMIT 1"
-    ))
-});
+pub(crate) fn limits(job: &Job) -> CallLimits {
+    CallLimits {
+        max_calls: job.payload["max_calls"].as_u64().unwrap_or(4),
+        max_input: job.payload["max_input_tokens"].as_u64().unwrap_or(64000),
+        max_output: job.payload["max_output_tokens"].as_u64().unwrap_or(8192),
+    }
+}
 
-// ?5 is false when this program cannot sync provider permissions: then the
-// sync of a connector in provider permission mode is left queued (as are
-// `permissions` jobs, through the excluded kinds) for a program that can.
-// ?6 lists the job kinds this program knows: a job of any other kind (queued
-// by an extension this program lacks) is left queued for a program that runs
-// it, and never hides known work behind the candidate cap.
-static LEASE_JOB_QUERY: LazyLock<[String; 2]> = LazyLock::new(|| {
-    [SQLITE_RUNNING_CONFLICT, RUNNING_CONFLICT].map(|conflict| format!(
-        "SELECT j.*,p.workspace_id FROM am_jobs j JOIN repo_projects p ON p.id=j.repository_id WHERE j.state IN ('queued','retry') AND j.not_before<=?1 AND j.kind NOT IN (SELECT value FROM json_each(?2)) AND j.kind IN (SELECT value FROM json_each(?6)) AND (?3::text IS NULL OR (j.repository_id=?3 AND j.kind=?4)) AND (?5 OR j.kind!='connector' OR NOT EXISTS (SELECT 1 FROM am_connectors c WHERE c.repository_id=j.repository_id AND c.id=json_extract(j.payload,'$.connector_id') AND json_extract(c.config,'$.permission_mode')='provider')) AND NOT {conflict} ORDER BY j.priority DESC,j.created_at LIMIT 100"
-    ))
-});
+impl Store {
+    pub(crate) fn job_queue(&self) -> SqlJobs {
+        SqlJobs::new(
+            self.pool.clone(),
+            Arc::new(|db, workspace, hash, kind| match permission(kind) {
+                Err(_) => Verdict::Skip,
+                Ok(permission) => match authorize_hash(db, workspace, hash, permission) {
+                    Ok(_) => Verdict::Allow,
+                    Err(_) => Verdict::Cancel,
+                },
+            }),
+        )
+    }
+
+    pub(crate) fn model_ledger(&self) -> SqlLedger {
+        SqlLedger::new(self.pool.clone())
+    }
+}
 
 /// Digest of the code job results depend on, recorded in job payloads (a
 /// queued workflow's replay key includes it). Only files of this crate and
@@ -396,9 +381,6 @@ pub fn enqueue_projection(
 /// neither failed by its own lease check nor taken over by another process.
 pub const LEASE_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// How long a lease beat waits for the store's write lock: longer than a
-/// SQLite checkpoint holds it ([`crate::db::CHECKPOINT_WAIT`]).
-const BEAT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How soon a beat that could not renew the lease tries again.
 const BEAT_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -417,17 +399,15 @@ pub fn with_lease_heartbeat<T>(
     work: impl FnOnce() -> T,
 ) -> T {
     let (done, beats) = std::sync::mpsc::channel::<()>();
+    let queue = store.job_queue();
     std::thread::scope(|scope| {
         scope.spawn(move || {
             let mut wait = every;
             while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = beats.recv_timeout(wait) {
-                let renewed = store
-                    .connect()
-                    .and_then(|db| {
-                        db.busy_timeout(BEAT_WAIT)?;
-                        renew(&db, job)
-                    })
-                    .is_ok();
+                let renewed = matches!(
+                    queue.heartbeat(&job.id, leased_by(job)),
+                    Ok(()) | Err(StoreError::Conflict { .. })
+                );
                 wait = if renewed {
                     every
                 } else {
@@ -460,18 +440,7 @@ fn project_job(store: &Store, job: &Job) -> Result<Value> {
         })
         .unwrap_or_default();
     let scope = |db: &Connection| -> Result<(Principal, String, String)> {
-        let row = one(
-            db,
-            "SELECT state,lease_token,lease_until FROM am_jobs WHERE id=?",
-            [&job.id],
-        )?
-        .ok_or_else(|| Error::conflict("Job was removed"))?;
-        if row["state"] != "running"
-            || s(&row, "lease_token") != job.lease
-            || s(&row, "lease_until") < now().as_str()
-        {
-            return Err(Error::conflict("Job lease expired or was cancelled"));
-        }
+        graphicle_store_sql::jobs::require_lease(db, &job.id, &job.lease).map_err(edge)?;
         let p = authorize_hash(db, &job.workspace, &job.principal_hash, "read")?;
         let identifier = s(&repo(db, &p, &job.repository)?, "id").to_string();
         let current = crate::graph_projection::current_episode(db, &identifier)?;
@@ -491,13 +460,15 @@ fn project_job(store: &Store, job: &Job) -> Result<Value> {
         Ok(built) => built,
         Err(current) => return Ok(skipped(&current)),
     };
-    store.transaction(|db| {
+    let (out, effects) = store.transaction(|db| {
         let (p, identifier, current) = scope(db)?;
         let identifier = identifier.as_str();
         if current != expected {
-            return Ok(skipped(&current));
+            return Ok((skipped(&current), Vec::new()));
         }
-        let info = crate::graph_projection::project_prebuilt(db, identifier, &p, built)?;
+        let outcome = crate::graph_projection::project_prebuilt(db, identifier, &p, built)?;
+        let info = outcome.value;
+        let effects = outcome.effects;
         for label in &labels {
             crate::graph_projection::label_episode(
                 db,
@@ -529,110 +500,63 @@ fn project_job(store: &Store, job: &Job) -> Result<Value> {
         // unresolved calls) to the configured retention; never nodes/edges.
         // A trim that removed rows is receipted like any other deletion.
         let retention = crate::retention::Retention::from_env();
-        out["retention"] = match crate::retention::apply(db, identifier, &retention) {
-            Ok(applied) => {
-                let removed = applied["deleted"].clone();
-                let any = removed
-                    .as_object()
-                    .is_some_and(|counts| counts.values().any(|n| n.as_u64().unwrap_or(0) > 0));
-                if any {
-                    let signed = crate::retention::remaining(db, identifier, &retention).and_then(
-                        |remaining| {
-                            crate::deletion::rows_receipt(
-                                db,
-                                &p,
-                                identifier,
-                                "retention.graph",
-                                "graph_by_products",
-                                json!({"retention": retention, "trigger": "projection"}),
-                                removed.clone(),
-                                &[],
-                                remaining,
-                                false,
-                            )
-                        },
-                    );
-                    out["retention_receipt"] = match signed {
-                        Ok(receipt) => receipt["id"].clone(),
-                        Err(error) => json!({"error": error.message}),
-                    };
+        out["retention"] = match crate::deletion::retained(db)
+            .and_then(|retained| {
+                crate::deletion::history(db).map(|history| (retained, history))
+            })
+            .and_then(|(retained, history)| {
+                db.retention_trim(
+                    &crate::deletion::gscope(&p, Some(identifier)),
+                    identifier,
+                    &graphicle_store::lifecycle::RetentionPolicy::from(&retention),
+                    Some("projection"),
+                    &retained,
+                    &history,
+                )
+                .map_err(Error::from)
+            }) {
+            Ok(trim) => {
+                if let Some(receipt) = &trim.receipt {
+                    out["retention_receipt"] = json!(receipt.id);
                 }
-                removed
+                trim.deleted
+                    .iter()
+                    .map(|(table, n)| (table.clone(), json!(n)))
+                    .collect::<serde_json::Map<String, Value>>()
+                    .into()
             }
             Err(error) => json!({"error": error.message}),
         };
-        Ok(out)
-    })
+        Ok((out, effects))
+    })?;
+    Ok(crate::effects::run(
+        store,
+        graphicle_store::Outcome::new(out, effects),
+    ))
 }
 
 /// Queue one cross-repository `link` run for the workspace after `episode`
 /// of `repository` was recorded, or after a connector sync or import changed
-/// its documents. Idempotent per workspace: a `link`
-/// job that is still waiting (queued or retry) covers every later change
-/// too, so it is replayed instead of duplicated; a job already running is
-/// *not* reused, because its pass may have read the store before this
-/// change. A running job with this very input (a connector sync leaves the
-/// episode as it was) gets a follow-up job of its own, which waits for it.
+/// its documents (the SQL is `graphicle_store_sql::jobs::enqueue_link`).
+/// Idempotent per workspace: a `link` job that is still waiting (queued or
+/// retry) covers every later change too, so it is replayed instead of
+/// duplicated; a job already running is *not* reused, because its pass may
+/// have read the store before this change.
 pub fn enqueue_link(
     db: &Connection,
     repository: &str,
     p: &Principal,
     episode: &str,
 ) -> Result<Value> {
-    if let Some(waiting) = one(
-        db,
-        "SELECT j.id,j.state FROM am_jobs j JOIN repo_projects r ON r.id=j.repository_id \
-         WHERE r.workspace_id=? AND j.kind='link' AND j.state IN ('queued','retry') ORDER BY j.created_at LIMIT 1",
-        [&p.workspace],
-    )? {
-        return Ok(
-            json!({"id":waiting["id"],"state":waiting["state"],"kind":"link","replayed":true}),
-        );
-    }
-    let mut input =
-        json!({"kind":"link","workspace":p.workspace,"trigger":repository,"episode":episode});
-    let stamp = now();
-    let mut follows = None;
-    // At most two rounds: a job with this input, then its follow-up, which
-    // cannot be running while the first is (one job runs per project).
-    for _ in 0..2 {
-        let input_hash = digest(&input);
-        let Some(existing) = one(
-            db,
-            "SELECT id,state FROM am_jobs WHERE repository_id=? AND kind='link' AND input_hash=?",
-            params![repository, input_hash],
-        )?
-        else {
-            break;
-        };
-        if existing["state"] == "running" {
-            follows = Some(s(&existing, "id").to_string());
-            input["after"] = existing["id"].clone();
-            continue;
-        }
-        db.execute(
-            "UPDATE am_jobs SET state='queued',not_before=?,updated_at=?,error=NULL,attempt=0 WHERE id=?",
-            params![stamp, stamp, s(&existing, "id")],
-        )?;
-        return Ok(json!({"id":existing["id"],"state":"queued","kind":"link","replayed":true}));
-    }
-    let input_hash = digest(&input);
-    let job_id = id();
-    let mut payload = json!({"kind":"link","workspace":p.workspace,"trigger":repository,"episode":episode,"runtime_revision":runtime_revision()});
-    if let Some(running) = &follows {
-        payload["after"] = json!(running);
-    }
-    db.execute(
-        "INSERT INTO am_jobs(id,repository_id,kind,input_hash,payload,principal_hash,state,priority,max_attempts,not_before,created_at,updated_at) VALUES(?,?,'link',?,?,?,'queued',-1,3,?,?,?)",
-        params![job_id, repository, input_hash, payload.to_string(), p.hash, stamp, stamp, stamp],
-    )?;
-    store::event(
+    graphicle_store_sql::jobs::enqueue_link(
         db,
         repository,
-        "workflow_queued",
-        json!({"id":job_id,"kind":"link","episode":episode}),
-    )?;
-    Ok(json!({"id":job_id,"state":"queued","kind":"link","replayed":false}))
+        &p.workspace,
+        &p.hash,
+        episode,
+        runtime_revision(),
+    )
+    .map_err(Error::from)
 }
 
 /// Execute a `link` job: resolve imports between every readable, projected
@@ -650,18 +574,7 @@ pub fn run_link(store: &Store, job: &Job) -> Result<Value> {
 
 /// The job still holds its lease (checked inside a write transaction).
 fn leased(db: &Connection, job: &Job) -> Result<()> {
-    let row = one(
-        db,
-        "SELECT state,lease_token,lease_until FROM am_jobs WHERE id=?",
-        [&job.id],
-    )?
-    .ok_or_else(|| Error::conflict("Job was removed"))?;
-    if row["state"] != "running"
-        || s(&row, "lease_token") != job.lease
-        || s(&row, "lease_until") < now().as_str()
-    {
-        return Err(Error::conflict("Job lease expired or was cancelled"));
-    }
+    graphicle_store_sql::jobs::require_lease(db, &job.id, &job.lease).map_err(edge)?;
     Ok(())
 }
 
@@ -841,19 +754,35 @@ fn run_on_own_runtime(worker: &Worker, job: &Job) -> Result<Value> {
             .unwrap_or_else(|_| Err(Error::bad("A job that follows the projection panicked")))
     })
 }
+/// The preconditions a job's reads and writes assert, from the state its
+/// payload pinned at queue time; source work pins none.
+fn expects(job: &Job) -> JobExpect {
+    if source_task(&job.kind) {
+        return JobExpect::source_work(&job.lease);
+    }
+    JobExpect {
+        lease: job.lease.clone(),
+        source_state: Some(s(&job.payload, "source_state").to_string()),
+        memory_state: job.payload["memory_state"].as_str().map(str::to_string),
+    }
+}
+/// A write of a leased job: `f` runs in one immediate transaction in which
+/// the job's [`JobExpect`] preconditions hold; a violated precondition
+/// answers conflict.
 #[track_caller]
-pub fn guarded<T>(
+pub fn write<T>(
     store: &Store,
     job: &Job,
     f: impl FnOnce(&Connection, &Principal, &Value) -> Result<T>,
 ) -> Result<T> {
+    let expect = expects(job);
     store.transaction(|db| {
-        let (p, repository) = still_valid(db, job)?;
+        let (p, repository) = still_valid(db, job, &expect)?;
         if db.engine() == crate::db::Engine::Postgres
             && let Some(namespace) = p.memory_scope().bind()
         {
             crate::store::lock_namespace_for_write(db, &job.workspace, namespace)?;
-            let (p, repository) = still_valid(db, job)?;
+            let (p, repository) = still_valid(db, job, &expect)?;
             return f(db, &p, &repository);
         }
         f(db, &p, &repository)
@@ -892,49 +821,32 @@ pub(crate) fn namespace_job_active(
 ) -> Result<bool> {
     let bind = scope.bind();
     store.read(|db| {
-        let job_live: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM am_jobs WHERE id=? AND memory_namespace IS NOT DISTINCT FROM ?)",
-            params![&job.id, bind],
-            |r| r.get(0),
-        )?;
-        if !job_live {
-            return Ok(false);
-        }
-        let cred_live: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM credentials WHERE workspace_id=? AND capability_hash=? AND revoked_at IS NULL AND memory_namespace IS NOT DISTINCT FROM ?)",
-            params![&job.workspace, &job.principal_hash, bind],
-            |r| r.get(0),
-        )?;
-        Ok(cred_live)
+        Ok(job_admin::namespace_job_active(
+            db,
+            &job.id,
+            &job.workspace,
+            &job.principal_hash,
+            bind,
+        )?)
     })
 }
-/// `guarded` for steps that only read: the same lease, authority and source
+/// [`write`] for steps that only read: the same lease, authority and source
 /// checks on a read-only snapshot, so the step never holds the write lock.
-pub fn guarded_read<T>(
+pub fn read<T>(
     store: &Store,
     job: &Job,
     f: impl FnOnce(&Connection, &Principal, &Value) -> Result<T>,
 ) -> Result<T> {
+    let expect = expects(job);
     store.read(|db| {
-        let (p, repository) = still_valid(db, job)?;
+        let (p, repository) = still_valid(db, job, &expect)?;
         f(db, &p, &repository)
     })
 }
 /// The job still holds its lease, its principal still has the permission, and
 /// the sources and reviewed memory it was queued against are unchanged.
-fn still_valid(db: &Connection, job: &Job) -> Result<(Principal, Value)> {
-    let row = one(
-        db,
-        "SELECT state,lease_token,lease_until FROM am_jobs WHERE id=?",
-        [&job.id],
-    )?
-    .ok_or_else(|| Error::conflict("Job was removed"))?;
-    if row["state"] != "running"
-        || s(&row, "lease_token") != job.lease
-        || s(&row, "lease_until") < now().as_str()
-    {
-        return Err(Error::conflict("Job lease expired or was cancelled"));
-    }
+fn still_valid(db: &Connection, job: &Job, expect: &JobExpect) -> Result<(Principal, Value)> {
+    graphicle_store_sql::jobs::require_lease(db, &job.id, &expect.lease).map_err(edge)?;
     let p = authorize_hash(
         db,
         &job.workspace,
@@ -942,27 +854,22 @@ fn still_valid(db: &Connection, job: &Job) -> Result<(Principal, Value)> {
         permission(&job.kind)?,
     )?;
     let repository = repo(db, &p, &job.repository)?;
-    if !source_task(&job.kind) {
+    if let Some(source_state) = &expect.source_state {
         // One read of the sources serves both checks.
         let documents = memory::documents(db, &repository, &p)?;
-        if memory::state(&documents) != s(&job.payload, "source_state") {
+        if memory::state(&documents) != *source_state {
             return Err(Error::conflict(
                 "Sources or source access changed during the job",
             ));
         }
-        if job.payload["memory_state"].is_string()
+        if let Some(memory_state) = &expect.memory_state
             && memory::reviewed_state_scoped_of(db, &repository, &documents, p.memory_scope())?
-                != s(&job.payload, "memory_state")
+                != *memory_state
         {
             return Err(Error::conflict("Reviewed memory changed during the job"));
         }
     }
     Ok((p, repository))
-}
-
-fn expire_leases(db: &Connection, stamp: &str) -> Result<()> {
-    db.execute("UPDATE am_jobs SET state=CASE WHEN attempt<max_attempts THEN 'retry' ELSE 'failed' END,error='Worker lease expired; inference billing may be unknown',lease_token=NULL,lease_until=NULL,updated_at=? WHERE state='running' AND lease_until<?",params![stamp,stamp])?;
-    Ok(())
 }
 
 /// Validate a workflow request before any database access; returns the
@@ -1158,11 +1065,7 @@ pub fn queue(
     // Idempotence alone is insufficient when two callers use different budgets.
     if source_task(kind) {
         let connector_id = string(args, "connector_id", 100)?;
-        for mut active in rows(
-            db,
-            "SELECT id,state,payload FROM am_jobs WHERE repository_id=? AND kind=? AND state IN ('queued','retry','running')",
-            params![identifier, kind],
-        )? {
+        for mut active in job_admin::active_jobs_of_kind(db, identifier, kind)? {
             decode(&mut active, "payload")?;
             if active["payload"]["connector_id"] == connector_id {
                 return Ok(
@@ -1182,27 +1085,14 @@ pub fn queue(
         payload["embedding_model"] = json!(name);
         payload["embedding_key"] = json!(model::key(profile));
     }
+    let namespace = p.memory_scope().bind();
     let progress = match kind {
-        "extract" => one(
-            db,
-            "SELECT count(*) AS count,max(created_at) AS latest FROM am_document_reads WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-            params![identifier, p.memory_scope().bind()],
-        )?,
-        "embed" => one(
-            db,
-            "SELECT count(*) AS count FROM am_vectors WHERE repository_id=? AND (memory_namespace IS NOT DISTINCT FROM ? OR identity NOT LIKE 'memory:%')",
-            params![identifier, p.memory_scope().bind()],
-        )?,
-        crate::observer::KIND => one(
-            db,
-            "SELECT count(*) AS count,max(created_at) AS latest FROM am_observer_notes WHERE repository_id=?",
-            [identifier],
-        )?,
-        "connector" | "permissions" | "connector_probe" => one(
-            db,
-            "SELECT generation,cursor FROM am_connectors WHERE repository_id=? AND id=?",
-            params![identifier, string(args, "connector_id", 100)?],
-        )?,
+        "extract" => job_admin::document_read_progress(db, identifier, namespace)?,
+        "embed" => job_admin::vector_progress(db, identifier, namespace)?,
+        crate::observer::KIND => job_admin::observer_note_progress(db, identifier)?,
+        "connector" | "permissions" | "connector_probe" => {
+            job_admin::connector_progress(db, identifier, string(args, "connector_id", 100)?)?
+        }
         _ => None,
     };
     payload["progress"] = json!(progress);
@@ -1210,17 +1100,12 @@ pub fn queue(
         payload["requested_at"] = json!(now());
     }
     let input_hash = digest(&json!({"payload":payload,"principal":p.hash}));
-    if let Some(mut old) = one(
-        db,
-        "SELECT id,state,result,error FROM am_jobs WHERE repository_id=? AND kind=? AND input_hash=? AND memory_namespace IS NOT DISTINCT FROM ?",
-        params![identifier, kind, input_hash, p.memory_scope().bind()],
-    )? {
+    if let Some(mut old) = job_admin::job_by_input(db, identifier, kind, &input_hash, namespace)? {
         decode(&mut old, "result")?;
         old["replayed"] = json!(true);
         return Ok(old);
     }
-    let active:i64=db.query_row("SELECT count(*) FROM am_jobs WHERE repository_id=? AND state IN ('queued','retry','running')",[identifier],|r|r.get(0))?;
-    if active >= 100 {
+    if job_admin::active_job_count(db, identifier)? >= 100 {
         return Err(Error::bad("Project queue is full"));
     }
     let encoded = payload.to_string();
@@ -1232,7 +1117,20 @@ pub fn queue(
     )?;
     let identifier_job = id();
     let stamp = now();
-    db.execute("INSERT INTO am_jobs(id,repository_id,kind,input_hash,payload,principal_hash,state,max_attempts,not_before,created_at,updated_at,memory_namespace) VALUES(?,?,?,?,?,?,'queued',?,?,?,?,?)",params![identifier_job,identifier,kind,input_hash,encoded,p.hash,max_attempts,stamp,stamp,stamp,p.memory_scope().bind()])?;
+    job_admin::insert_job(
+        db,
+        &job_admin::NewJob {
+            id: &identifier_job,
+            repository: identifier,
+            kind,
+            input_hash: &input_hash,
+            payload: &encoded,
+            principal_hash: &p.hash,
+            max_attempts,
+            stamp: &stamp,
+            namespace,
+        },
+    )?;
     store::event_scoped(
         db,
         identifier,
@@ -1259,7 +1157,7 @@ impl Store {
             return Err(Error::bad("auto is set by the service"));
         }
         let permission = check(args, &config)?;
-        self.authorized(workspace, token, permission, |db, p| {
+        self.write_as(&crate::store::read_scope(workspace, token, permission), |db, p| {
             queue(db, p, args, &config)
         })
         .inspect(|job| {
@@ -1269,46 +1167,81 @@ impl Store {
         })
     }
     pub fn job_status(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized_read(workspace,token,"read",|db,p| {
-            let repository=repo(db,p,string(args,"repository_id",100)?)?;
-            let mut result=Vec::new();
+        self.authorized_read(workspace, token, "read", |db, p| {
+            let repository = repo(db, p, string(args, "repository_id", 100)?)?;
+            let mut result = Vec::new();
             // The caller's source view and reviewed memory, read once per call.
-            let mut documents:Option<Vec<Value>>=None;
-            let mut sources:Option<String>=None;
-            let mut reviewed:Option<String>=None;
+            let mut documents: Option<Vec<Value>> = None;
+            let mut sources: Option<String> = None;
+            let mut reviewed: Option<String> = None;
             // The list is a recent window; an ID lookup must search outside it.
-            let jobs = match args["job_id"].as_str() {
-                Some(job_id) => rows(db,"SELECT id,kind,state,payload,principal_hash,attempt,result,error,created_at,updated_at FROM am_jobs WHERE repository_id=? AND id=? AND memory_namespace IS NOT DISTINCT FROM ?",params![s(&repository,"id"),job_id,p.memory_scope().bind()])?,
-                None => rows(db,"SELECT id,kind,state,payload,principal_hash,attempt,result,error,created_at,updated_at FROM am_jobs WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? ORDER BY created_at DESC LIMIT 100",params![s(&repository,"id"),p.memory_scope().bind()])?,
-            };
+            let jobs = job_admin::jobs_in_namespace(
+                db,
+                s(&repository, "id"),
+                args["job_id"].as_str(),
+                p.memory_scope().bind(),
+            )?;
             for mut row in jobs {
-                if p.role!="owner" && s(&row,"principal_hash")!=p.hash {continue;}
-                decode(&mut row,"result")?;decode(&mut row,"payload")?;
+                if p.role != "owner" && s(&row, "principal_hash") != p.hash {
+                    continue;
+                }
+                decode(&mut row, "result")?;
+                decode(&mut row, "payload")?;
                 // Work this program cannot run waits for one that can.
-                if ["queued","retry"].contains(&s(&row,"state")) && let Some(reason)=unavailable(db,s(&repository,"id"),s(&row,"kind"),&row["payload"])? {row["waiting_for"]=json!(reason);}
+                if ["queued", "retry"].contains(&s(&row, "state"))
+                    && let Some(reason) =
+                        unavailable(db, s(&repository, "id"), s(&row, "kind"), &row["payload"])?
+                {
+                    row["waiting_for"] = json!(reason);
+                }
                 // An unsupported kind names its unit, whatever its state.
-                if let Some(archived)=crate::archived::kind(s(&row,"kind")) {row["archived"]=json!(archived.listing());}
+                if let Some(archived) = crate::archived::kind(s(&row, "kind")) {
+                    row["archived"] = json!(archived.listing());
+                }
                 // Job answers can include private evidence. Recheck the caller's
                 // entire source view even after the job has finished.
-                if !source_task(s(&row,"kind")) {
-                    if documents.is_none() {documents=Some(memory::documents(db,&repository,p)?);}
-                    let view=documents.as_deref().unwrap_or_default();
-                    if sources.is_none() {sources=Some(memory::state(view));}
-                    if Some(s(&row["payload"],"source_state"))!=sources.as_deref() {
-                        row["result"]=Value::Null;row["result_unavailable"]=json!("source_view_changed");
+                if !source_task(s(&row, "kind")) {
+                    if documents.is_none() {
+                        documents = Some(memory::documents(db, &repository, p)?);
+                    }
+                    let view = documents.as_deref().unwrap_or_default();
+                    if sources.is_none() {
+                        sources = Some(memory::state(view));
+                    }
+                    if Some(s(&row["payload"], "source_state")) != sources.as_deref() {
+                        row["result"] = Value::Null;
+                        row["result_unavailable"] = json!("source_view_changed");
                     }
                     if row["payload"]["memory_state"].is_string() {
-                        if reviewed.is_none() {reviewed=Some(memory::reviewed_state_scoped_of(db,&repository,view,p.memory_scope())?);}
-                        if Some(s(&row["payload"],"memory_state"))!=reviewed.as_deref() {
-                            row["result"]=Value::Null;row["result_unavailable"]=json!("reviewed_memory_changed");
+                        if reviewed.is_none() {
+                            reviewed = Some(memory::reviewed_state_scoped_of(
+                                db,
+                                &repository,
+                                view,
+                                p.memory_scope(),
+                            )?);
+                        }
+                        if Some(s(&row["payload"], "memory_state")) != reviewed.as_deref() {
+                            row["result"] = Value::Null;
+                            row["result_unavailable"] = json!("reviewed_memory_changed");
                         }
                     }
                 }
-                let mut calls=rows(db,"SELECT c.*,r.state AS call_state,r.usage_reported,r.error FROM am_model_calls c LEFT JOIN am_call_reservations r ON r.id=c.id WHERE c.job_id=? ORDER BY c.created_at",[s(&row,"id")])?;
+                let mut calls = job_admin::job_calls(db, s(&row, "id"))?;
                 calls.iter_mut().for_each(crate::memory_scope::conceal);
-                row["calls"]=json!(calls);row.as_object_mut().unwrap().remove("principal_hash");row.as_object_mut().unwrap().remove("payload");result.push(row);
+                row["calls"] = json!(calls);
+                row.as_object_mut().unwrap().remove("principal_hash");
+                row.as_object_mut().unwrap().remove("payload");
+                result.push(row);
             }
-            if args["job_id"].is_string() {result.into_iter().next().ok_or_else(||Error::bad("Job unavailable"))}else{Ok(json!({"jobs":result}))}
+            if args["job_id"].is_string() {
+                result
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| Error::bad("Job unavailable"))
+            } else {
+                Ok(json!({"jobs":result}))
+            }
         })
     }
     /// Explicitly retry a failed/cancelled job with a fresh bounded budget.
@@ -1320,15 +1253,16 @@ impl Store {
         args: &Value,
         config: &model::Config,
     ) -> Result<Value> {
-        let retry = self.authorized(workspace, token, "read", |db, p| {
+        let retry = self.write_as(&crate::store::read_scope(workspace, token, "read"), |db, p| {
             let repository = repo(db, p, string(args, "repository_id", 100)?)?;
             // A job is retried only in the namespace that queued it; another
             // namespace's job is "unavailable", as an unknown id is, and the
             // owner does not re-run a namespace's job in shared memory.
-            let mut old = one(
+            let mut old = job_admin::job_of_namespace(
                 db,
-                "SELECT * FROM am_jobs WHERE repository_id=?1 AND id=?2 AND memory_namespace IS NOT DISTINCT FROM ?3",
-                params![s(&repository, "id"), string(args, "job_id", 100)?, p.memory_scope().bind()],
+                s(&repository, "id"),
+                string(args, "job_id", 100)?,
+                p.memory_scope().bind(),
             )?
             .ok_or_else(|| Error::bad("Job unavailable"))?;
             if p.role != "owner" && s(&old, "principal_hash") != p.hash {
@@ -1366,23 +1300,22 @@ impl Store {
         Ok(result)
     }
     pub fn cancel_job(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace, token, "read", |db, p| {
+        self.write_as(&crate::store::read_scope(workspace, token, "read"), |db, p| {
             repo(db, p, string(args, "repository_id", 100)?)?;
             let job_id = string(args, "job_id", 100)?;
-            let job = one(
+            let job = job_admin::job_visible_to(
                 db,
-                "SELECT * FROM am_jobs WHERE repository_id=?1 AND id=?2 AND (?3=1 OR memory_namespace IS NOT DISTINCT FROM ?4)",
-                params![s(args, "repository_id"), job_id, i64::from(p.role == "owner"), p.memory_scope().bind()],
+                s(args, "repository_id"),
+                job_id,
+                p.role == "owner",
+                p.memory_scope().bind(),
             )?
             .ok_or_else(|| Error::bad("Job unavailable"))?;
             if p.role != "owner" && s(&job, "principal_hash") != p.hash {
                 return Err(Error::denied());
             }
             if ["queued", "retry", "running"].contains(&s(&job, "state")) {
-                db.execute(
-                    "UPDATE am_jobs SET state='cancelled',updated_at=?,lease_token=NULL WHERE id=?",
-                    params![now(), job_id],
-                )?;
+                job_admin::cancel_job(db, job_id, &now())?;
             }
             Ok(json!({"id":job_id,"cancelled":true,"in_flight_provider_request_may_finish":true}))
         })
@@ -1393,26 +1326,7 @@ impl Store {
     /// Kind of the job `lease_job` would offer next (priority order, honouring
     /// `not_before` and source/repository serialization), without leasing it.
     pub fn peek_ready_kind(&self) -> Result<Option<String>> {
-        let db = self.connect()?;
-        let stamp = now();
-        // A crashed worker may leave the only job running. Recover it before
-        // admission checks, or an otherwise idle queue never retries it.
-        // Ordinary idle polls remain reads and do not take the write lock.
-        if one(
-            &db,
-            "SELECT 1 AS expired FROM am_jobs WHERE state='running' AND lease_until<? LIMIT 1",
-            [&stamp],
-        )?
-        .is_some()
-        {
-            self.transaction(|db| expire_leases(db, &stamp))?;
-        }
-        Ok(one(
-            &db,
-            &READY_JOB_QUERY[usize::from(db.engine() == crate::db::Engine::Postgres)],
-            [&stamp],
-        )?
-        .map(|row| s(&row, "kind").to_string()))
+        self.job_queue().next_ready_kind().map_err(edge)
     }
     /// Lease the next ready job whose kind is not in `excluded` (G08 admission).
     /// Running work blocks other jobs in the same repository. Only explicitly
@@ -1431,52 +1345,54 @@ impl Store {
         excluded: &[&str],
         only: Option<(&str, &str)>,
     ) -> Result<Option<Job>> {
-        // Work only an extension runs stays queued while none is installed.
         let provider_sync = crate::connectors::provider_permission_sync();
-        let mut excluded = excluded.to_vec();
+        let mut exclude: Vec<String> = excluded.iter().map(|kind| kind.to_string()).collect();
         if !provider_sync {
-            excluded.push(PERMISSIONS);
+            exclude.push(PERMISSIONS.into());
         }
-        self.transaction(|db| {
-            let stamp=now();
-            expire_leases(db, &stamp)?;
-            // Apply admission/repository filters before the candidate cap so
-            // unrelated ready jobs cannot hide all eligible work.
-            for mut row in rows(db,&LEASE_JOB_QUERY[usize::from(db.engine() == crate::db::Engine::Postgres)],params![stamp,json!(excluded).to_string(),only.map(|v|v.0),only.map(|v|v.1),provider_sync,json!(known_kinds()).to_string()])? {
-                // Known kinds only (?6); a kind unknown here stays queued.
-                let Ok(permission)=permission(s(&row,"kind")) else {continue};
-                if authorize_hash(db,s(&row,"workspace_id"),s(&row,"principal_hash"),permission).is_err() {
-                    db.execute("UPDATE am_jobs SET state='cancelled',error='Credential unavailable',updated_at=? WHERE id=?",params![stamp,s(&row,"id")])?;continue;
-                }
-                decode(&mut row,"payload")?;let lease=id();
-                let until=(chrono::Utc::now()+chrono::Duration::seconds(240)).to_rfc3339_opts(chrono::SecondsFormat::Micros,true);
-                db.execute("UPDATE am_jobs SET state='running',attempt=attempt+1,lease_token=?,lease_until=?,updated_at=? WHERE id=?",params![lease,until,stamp,s(&row,"id")])?;
-                return Ok(Some(Job{id:s(&row,"id").into(),repository:s(&row,"repository_id").into(),workspace:s(&row,"workspace_id").into(),principal_hash:s(&row,"principal_hash").into(),lease,kind:s(&row,"kind").into(),payload:row["payload"].clone()}));
-            }
-            Ok(None)
-        })
+        let filter = LeaseFilter {
+            exclude,
+            only: only.map(|(repository, kind)| OnlyJob {
+                repository: repository.into(),
+                kind: kind.into(),
+            }),
+            known_kinds: known_kinds().into_iter().map(String::from).collect(),
+            provider_permission_sync: provider_sync,
+        };
+        let leased = self.job_queue().lease(&filter, 1).map_err(edge)?;
+        leased
+            .into_iter()
+            .next()
+            .map(|job| {
+                Ok(Job {
+                    payload: serde_json::from_str(&job.payload)?,
+                    id: job.id,
+                    repository: job.repository,
+                    workspace: job.workspace,
+                    principal_hash: job.principal_hash,
+                    lease: job.lease,
+                    kind: job.kind,
+                })
+            })
+            .transpose()
     }
     pub fn finish_job(&self, job: &Job, result: Result<Value>) -> Result<()> {
-        self.transaction(|db| {
-            let Some(current)=one(db,"SELECT * FROM am_jobs WHERE id=?",[&job.id])? else{return Ok(())};
-            if s(&current,"lease_token")!=job.lease || current["state"]!="running" {return Ok(());}
-            let (state,value,error)=match result {Ok(value)=>("complete",Some(value.to_string()),None),Err(error)=>{
-                db.execute("DELETE FROM am_model_cache WHERE repository_id=? AND request_hash IN (SELECT request_hash FROM am_model_calls WHERE job_id=?)",params![job.repository,job.id])?;
-                let retry=current["attempt"].as_u64()<current["max_attempts"].as_u64() && error.status!=axum::http::StatusCode::CONFLICT && error.status!=axum::http::StatusCode::FORBIDDEN;
-                (if retry {"retry"}else{"failed"},None,Some(error.message))
-            }};
-            // Exponential backoff per attempt (G08): 30 s, 60 s, 120 s, ... capped.
-            let later=crate::ingestion::backoff_stamp(current["attempt"].as_u64().unwrap_or(1));
-            db.execute("UPDATE am_jobs SET state=?,result=?,error=?,not_before=?,lease_token=NULL,lease_until=NULL,updated_at=? WHERE id=?",params![state,value,error,later,now(),job.id])?;
-            store::job_event(db,&job.repository,&job.id,"workflow_finished",json!({"id":job.id,"state":state}))?;Ok(())
-        })
+        let queue = self.job_queue();
+        let settled = match result {
+            Ok(value) => queue.complete(&job.id, leased_by(job), &value.to_string()),
+            Err(error) => {
+                let retryable = error.status != axum::http::StatusCode::CONFLICT
+                    && error.status != axum::http::StatusCode::FORBIDDEN;
+                queue
+                    .fail(&job.id, leased_by(job), &error.message, retryable)
+                    .map(|_| ())
+            }
+        };
+        match settled {
+            Err(StoreError::Conflict { .. }) => Ok(()),
+            other => other.map_err(edge),
+        }
     }
-}
-pub fn renew(db: &Connection, job: &Job) -> Result<()> {
-    let until = (chrono::Utc::now() + chrono::Duration::seconds(240))
-        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-    db.execute("UPDATE am_jobs SET lease_until=?,updated_at=? WHERE id=? AND lease_token=? AND state='running'",params![until,now(),job.id,job.lease])?;
-    Ok(())
 }
 #[derive(Clone)]
 pub struct Worker {
@@ -1536,20 +1452,16 @@ impl Worker {
     /// Whether `infer` would accept one more uncached call of this size, so a
     /// batch workflow can stop cleanly instead of failing on its budget.
     pub fn fits(&self, job: &Job, input_tokens: usize) -> Result<bool> {
-        guarded_read(&self.store, job, |db, _, _| {
-            let totals=one(db,"SELECT count(*) AS calls,coalesce(sum(input_reserved),0) AS input,coalesce(sum(output_reserved),0) AS output FROM am_call_reservations WHERE job_id=?",[&job.id])?.unwrap();
-            let used = |key: &str| totals[key].as_u64().unwrap_or(0);
-            Ok(
-                used("calls") < job.payload["max_calls"].as_u64().unwrap_or(4)
-                    && used("input") + input_tokens as u64
-                        <= job.payload["max_input_tokens"].as_u64().unwrap_or(64000)
-                    && job.payload["max_output_tokens"]
-                        .as_u64()
-                        .unwrap_or(8192)
-                        .saturating_sub(used("output"))
-                        >= 64,
-            )
-        })
+        read(&self.store, job, |_, _, _| Ok(()))?;
+        let used = self
+            .store
+            .model_ledger()
+            .reserved_totals(&job.id)
+            .map_err(edge)?;
+        let limits = limits(job);
+        Ok(used.calls < limits.max_calls
+            && used.input + input_tokens as u64 <= limits.max_input
+            && limits.max_output.saturating_sub(used.output) >= 64)
     }
     pub async fn infer(
         &self,
@@ -1587,7 +1499,7 @@ impl Worker {
             .as_deref()
             .map(|reference| self.store.resolve_credential(&job.workspace, reference))
             .transpose()?;
-        let namespace = guarded_read(&self.store, job, |_, p, _| {
+        let namespace = read(&self.store, job, |_, p, _| {
             Ok(p.memory_scope().bind().map(str::to_owned))
         })?;
         let mut request = json!({"model":model::key(profile),"instructions":instructions,"input":input,"schema":schema,"scope":job.repository,"source_state":job.payload["source_state"]});
@@ -1598,72 +1510,50 @@ impl Worker {
         let reservation = id();
         let input_tokens = model::request_tokens(instructions, input, schema);
         let mut output_limit = profile.output_limit;
-        let cached = guarded(&self.store, job, |db, _, _| {
-            renew(db, job)?;
-            if let Some(row) = one(
-                db,
-                "SELECT result FROM am_model_cache WHERE repository_id=? AND request_hash=? AND source_state=? AND memory_namespace IS NOT DISTINCT FROM ?",
-                params![
-                    job.repository,
-                    request_hash,
-                    s(&job.payload, "source_state"),
-                    namespace.as_deref()
-                ],
-            )? {
-                db.execute(
-                    "INSERT INTO am_model_calls(id,repository_id,job_id,provider,model,request_hash,input_tokens,output_tokens,elapsed_ms,cached,created_at,memory_namespace) VALUES(?,?,?,?,?,?,?,?,?,?,?,(SELECT memory_namespace FROM am_jobs WHERE id=?3))",
-                    params![
-                        reservation,
-                        job.repository,
-                        job.id,
-                        profile.protocol,
-                        profile.model,
-                        request_hash,
-                        0,
-                        0,
-                        0,
-                        1,
-                        now()
-                    ],
-                )?;
-                return Ok(Some(
-                    serde_json::from_str::<model::Reply>(s(&row, "result"))
-                        .map_err(|_| Error::bad("Invalid model cache"))?,
-                ));
+        read(&self.store, job, |_, _, _| Ok(()))?;
+        let reserved = self
+            .store
+            .model_ledger()
+            .reserve(
+                &job.id,
+                leased_by(job),
+                &ReserveRequest {
+                    limits: limits(job),
+                    spare_calls: 0,
+                    output_floor: Some(64),
+                    cache: Some(ReplyKey {
+                        repository: job.repository.clone(),
+                        source_state: s(&job.payload, "source_state").into(),
+                    }),
+                    calls: vec![CallReservation {
+                        id: reservation.clone(),
+                        request_hash: request_hash.clone(),
+                        provider: profile.protocol.clone(),
+                        model: profile.model.clone(),
+                        input_reserved: input_tokens as u64,
+                        output_reserved: output_limit as u64,
+                        recorded_input: input_tokens as u64,
+                    }],
+                },
+            )
+            .map_err(|error| match error {
+                StoreError::Exhausted(_) => {
+                    Error::bad("Workflow inference budget exhausted; completed work is retained")
+                }
+                other => edge(other),
+            })?;
+        let cached = match reserved {
+            Reserved::Cached(reply) => Some(
+                serde_json::from_str::<model::Reply>(&reply)
+                    .map_err(|_| Error::bad("Invalid model cache"))?,
+            ),
+            Reserved::Granted {
+                output_limit: granted,
+            } => {
+                output_limit = granted as usize;
+                None
             }
-            let totals=one(db,"SELECT count(*) AS calls,coalesce(sum(input_reserved),0) AS input,coalesce(sum(output_reserved),0) AS output FROM am_call_reservations WHERE job_id=?",[&job.id])?.unwrap();
-            let remaining = (job.payload["max_output_tokens"].as_u64().unwrap_or(8192) as usize)
-                .saturating_sub(totals["output"].as_u64().unwrap_or(0) as usize);
-            output_limit = output_limit.min(remaining);
-            if totals["calls"].as_u64().unwrap_or(0)
-                >= job.payload["max_calls"].as_u64().unwrap_or(4)
-                || totals["input"].as_u64().unwrap_or(0) + input_tokens as u64
-                    > job.payload["max_input_tokens"].as_u64().unwrap_or(64000)
-                || output_limit < 64
-            {
-                return Err(Error::bad(
-                    "Workflow inference budget exhausted; completed work is retained",
-                ));
-            }
-            db.execute("INSERT INTO am_call_reservations(id,job_id,request_hash,state,input_reserved,output_reserved,created_at,memory_namespace) VALUES(?,?,?,'started',?,?,?,(SELECT memory_namespace FROM am_jobs WHERE id=?2))",params![reservation,job.id,request_hash,input_tokens,output_limit,now()])?;
-            db.execute(
-                "INSERT INTO am_model_calls(id,repository_id,job_id,provider,model,request_hash,input_tokens,output_tokens,elapsed_ms,cached,created_at,memory_namespace) VALUES(?,?,?,?,?,?,?,?,?,?,?,(SELECT memory_namespace FROM am_jobs WHERE id=?3))",
-                params![
-                    reservation,
-                    job.repository,
-                    job.id,
-                    profile.protocol,
-                    profile.model,
-                    request_hash,
-                    input_tokens,
-                    output_limit,
-                    0,
-                    0,
-                    now()
-                ],
-            )?;
-            Ok(None)
-        })?;
+        };
         if let Some(reply) = cached {
             let mut value = reply.json_for(schema)?;
             let cut = cap_arrays(schema, &mut value, capped);
@@ -1693,34 +1583,47 @@ impl Worker {
             )
             .await
         };
-        // Record even a failed/unknown provider call independently of job access.
-        self.store.transaction(|db| {
-            match &reply {
-                Ok(reply)=>{
-                    db.execute("UPDATE am_call_reservations SET state='finished',input_reserved=?,output_reserved=?,usage_reported=?,finished_at=? WHERE id=?",params![reply.input_tokens,reply.output_tokens,reply.usage_reported,now(),reservation])?;
-                    db.execute("UPDATE am_model_calls SET input_tokens=?,output_tokens=?,elapsed_ms=?,model=? WHERE id=?",params![reply.input_tokens,reply.output_tokens,reply.elapsed_ms,reply.model,reservation])?;
-                },Err(error)=>{
-                    let reported = error.provider_failure.as_ref().and_then(|failure|
-                        failure.input_tokens.zip(failure.output_tokens));
-                    if let Some((input, output)) = reported {
-                        db.execute("UPDATE am_call_reservations SET state='failed',input_reserved=?,output_reserved=?,usage_reported=1,error=?,finished_at=? WHERE id=?",params![input,output,error.message,now(),reservation])?;
-                        db.execute("UPDATE am_model_calls SET input_tokens=?,output_tokens=? WHERE id=?",params![input,output,reservation])?;
-                    } else {
-                        db.execute("UPDATE am_call_reservations SET state='unknown_usage',error=?,finished_at=? WHERE id=?",params![error.message,now(),reservation])?;
-                    }
-                    if let Some(failure) = &error.provider_failure {
-                        db.execute("UPDATE am_model_calls SET elapsed_ms=?,model=? WHERE id=?",params![failure.elapsed_ms,failure.model,reservation])?;
-                    }
+        let outcome = match &reply {
+            Ok(reply) => Settlement::Finished {
+                input_tokens: reply.input_tokens as u64,
+                output_tokens: Some(reply.output_tokens as u64),
+                elapsed_ms: reply.elapsed_ms,
+                model: Some(reply.model.clone()),
+                usage_reported: reply.usage_reported,
+            },
+            Err(error) => {
+                let failure = error.provider_failure.as_ref();
+                let reported =
+                    failure.and_then(|failure| failure.input_tokens.zip(failure.output_tokens));
+                let elapsed_ms = failure.map(|failure| failure.elapsed_ms);
+                let model = failure.map(|failure| failure.model.clone());
+                match reported {
+                    Some((input, output)) => Settlement::Failed {
+                        input,
+                        output,
+                        error: error.message.clone(),
+                        elapsed_ms,
+                        model,
+                    },
+                    None => Settlement::UnknownUsage {
+                        error: error.message.clone(),
+                        elapsed_ms,
+                        model,
+                    },
                 }
-            }Ok(())
-        })?;
+            }
+        };
+        self.store
+            .model_ledger()
+            .settle(&[(reservation.clone(), outcome)])
+            .map_err(edge)?;
         let reply = reply?;
         let raw = reply.json()?;
         let mut value = reply.json_for(schema)?;
         let restored = value != raw;
         let cut = cap_arrays(schema, &mut value, capped);
         validate_output(schema, &value)?;
-        guarded(&self.store, job, |db, p, _| {
+        write(&self.store, job, |db, p, _| {
             if restored {
                 store::event_scoped(
                     db,
@@ -1730,17 +1633,6 @@ impl Worker {
                     json!({"job_id":job.id,"request_hash":request_hash,"semantic_fields_changed":false}),
                 )?;
             }
-            db.execute(
-                "INSERT INTO am_model_cache(repository_id,request_hash,source_state,result,created_at,memory_namespace) VALUES(?,?,?,?,?,?) ON CONFLICT(repository_id,request_hash) DO UPDATE SET source_state=excluded.source_state,result=excluded.result,created_at=excluded.created_at WHERE am_model_cache.memory_namespace IS NOT DISTINCT FROM excluded.memory_namespace",
-                params![
-                    job.repository,
-                    request_hash,
-                    s(&job.payload, "source_state"),
-                    serde_json::to_string(&reply)?,
-                    now(),namespace.as_deref()
-                ],
-            )?;
-            db.execute("DELETE FROM am_model_cache WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? AND request_hash IN (SELECT request_hash FROM am_model_cache WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? ORDER BY created_at DESC LIMIT ALL OFFSET 500)",params![job.repository,namespace.as_deref(),job.repository,namespace.as_deref()])?;
             // A cached answer is only as current as the principal that produced it.
             crate::invalidation::record_dependency(
                 db,
@@ -1753,6 +1645,17 @@ impl Worker {
             )?;
             Ok(())
         })?;
+        self.store
+            .model_ledger()
+            .cache_reply(
+                &job.id,
+                leased_by(job),
+                &job.repository,
+                &request_hash,
+                s(&job.payload, "source_state"),
+                &serde_json::to_string(&reply)?,
+            )
+            .map_err(edge)?;
         Ok((value, cut))
     }
     pub async fn embeddings(
@@ -1794,46 +1697,55 @@ impl Worker {
             request["role"] = json!("query");
         }
         let request_hash = digest(&request);
-        guarded(&self.store, job, |db, _, _| {
-            renew(db, job)?;
-            let totals=one(db,"SELECT count(*) AS calls,coalesce(sum(input_reserved),0) AS input FROM am_call_reservations WHERE job_id=?",[&job.id])?.unwrap();
-            if totals["calls"].as_u64().unwrap_or(0)
-                >= job.payload["max_calls"].as_u64().unwrap_or(4)
-                || totals["input"].as_u64().unwrap_or(0) + input as u64
-                    > job.payload["max_input_tokens"].as_u64().unwrap_or(64000)
-            {
-                return Err(Error::bad("Embedding budget exhausted"));
-            }
-            db.execute("INSERT INTO am_call_reservations(id,job_id,request_hash,state,input_reserved,output_reserved,created_at,memory_namespace) VALUES(?,?,?,'started',?,0,?,(SELECT memory_namespace FROM am_jobs WHERE id=?2))",params![call_id,job.id,request_hash,input,now()])?;
-            db.execute(
-                "INSERT INTO am_model_calls(id,repository_id,job_id,provider,model,request_hash,input_tokens,output_tokens,elapsed_ms,cached,created_at,memory_namespace) VALUES(?,?,?,?,?,?,?,?,?,?,?,(SELECT memory_namespace FROM am_jobs WHERE id=?3))",
-                params![
-                    call_id,
-                    job.repository,
-                    job.id,
-                    profile.protocol,
-                    profile.model,
-                    request_hash,
-                    input,
-                    0,
-                    0,
-                    0,
-                    now()
-                ],
-            )?;
-            Ok(())
-        })?;
+        read(&self.store, job, |_, _, _| Ok(()))?;
+        self.store
+            .model_ledger()
+            .reserve(
+                &job.id,
+                leased_by(job),
+                &ReserveRequest {
+                    limits: limits(job),
+                    spare_calls: 0,
+                    output_floor: None,
+                    cache: None,
+                    calls: vec![CallReservation {
+                        id: call_id.clone(),
+                        request_hash,
+                        provider: profile.protocol.clone(),
+                        model: profile.model.clone(),
+                        input_reserved: input as u64,
+                        output_reserved: 0,
+                        recorded_input: input as u64,
+                    }],
+                },
+            )
+            .map_err(|error| match error {
+                StoreError::Exhausted(_) => Error::bad("Embedding budget exhausted"),
+                other => edge(other),
+            })?;
         let start = std::time::Instant::now();
         let result =
             model::embed_role(&self.client, profile, texts, credential.as_deref(), query).await;
-        self.store.transaction(|db| {
-            match &result {Ok((_,tokens,reported))=>{
-                db.execute("UPDATE am_call_reservations SET state='finished',input_reserved=?,usage_reported=?,finished_at=? WHERE id=?",params![tokens,reported,now(),call_id])?;
-                db.execute("UPDATE am_model_calls SET input_tokens=?,elapsed_ms=? WHERE id=?",params![tokens,start.elapsed().as_millis() as u64,call_id])?;
-            },Err(error)=>{db.execute("UPDATE am_call_reservations SET state='unknown_usage',error=?,finished_at=? WHERE id=?",params![error.message,now(),call_id])?;}}Ok(())
-        })?;
+        let outcome = match &result {
+            Ok((_, tokens, reported)) => Settlement::Finished {
+                input_tokens: *tokens as u64,
+                output_tokens: None,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                model: None,
+                usage_reported: *reported,
+            },
+            Err(error) => Settlement::UnknownUsage {
+                error: error.message.clone(),
+                elapsed_ms: None,
+                model: None,
+            },
+        };
+        self.store
+            .model_ledger()
+            .settle(&[(call_id, outcome)])
+            .map_err(edge)?;
         let (vectors, _, _) = result?;
-        guarded_read(&self.store, job, |_, _, _| Ok(()))?;
+        read(&self.store, job, |_, _, _| Ok(()))?;
         Ok(vectors)
     }
 }
@@ -1875,6 +1787,42 @@ fn validate_output(schema: &Value, value: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_jobs_expect_mirrors_its_pinned_payload() {
+        let job = |kind: &str, payload: Value| Job {
+            id: "j".into(),
+            repository: "r".into(),
+            workspace: "w".into(),
+            principal_hash: "h".into(),
+            lease: "lease".into(),
+            kind: kind.into(),
+            payload,
+        };
+        assert_eq!(
+            expects(&job(
+                "basic",
+                json!({"source_state":"s1","memory_state":"m1"})
+            )),
+            JobExpect {
+                lease: "lease".into(),
+                source_state: Some("s1".into()),
+                memory_state: Some("m1".into()),
+            }
+        );
+        assert_eq!(
+            expects(&job("basic", json!({"source_state":"s1"}))),
+            JobExpect {
+                lease: "lease".into(),
+                source_state: Some("s1".into()),
+                memory_state: None,
+            }
+        );
+        assert_eq!(
+            expects(&job("connector", json!({"source_state":"s1"}))),
+            JobExpect::source_work("lease")
+        );
+    }
 
     #[test]
     fn namespace_job_active_detects_deleted_job_and_revoked_key() {

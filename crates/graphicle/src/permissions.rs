@@ -3,10 +3,10 @@
 //! when a document's provider permissions are missing, incomplete or older
 //! than the connector allows, for example in a store whose provider
 //! permissions no installed extension keeps current.
-use crate::db::{Connection, params};
+use crate::db::Connection;
 use crate::{
     Result,
-    store::{Principal, rows, s},
+    store::{Principal, s},
 };
 use serde_json::Value;
 
@@ -38,34 +38,18 @@ pub fn allows(
     if p.role == "owner" {
         return Ok(true);
     }
-    let identities = rows(
-        db,
-        "SELECT external_id FROM am_provider_identities WHERE workspace_id=? AND provider=? AND credential_id=?",
-        params![workspace, provider, p.credential],
-    )?;
-    let mut accounts = rows(
-        db,
-        "SELECT external_id,email FROM am_oauth_accounts WHERE workspace_id=? AND provider=? AND state='active'",
-        params![workspace, provider],
-    )?;
-    accounts.extend(rows(
-        db,
-        "SELECT external_id,email FROM am_provider_emails WHERE workspace_id=? AND provider=?",
-        params![workspace, provider],
-    )?);
+    let directory =
+        graphicle_store_sql::secrets::provider_directory(db, workspace, provider, &p.credential)?;
     for grant in permission["principals"].as_array().into_iter().flatten() {
         if grant["type"] == "anyone" {
             return Ok(true);
         }
-        for identity in &identities {
-            if grant["type"] == "user" && grant["id"] == identity["external_id"] {
+        for identity in &directory.identities {
+            if grant["type"] == "user" && grant["id"] == *identity {
                 return Ok(true);
             }
-            if let Some(account) = accounts
-                .iter()
-                .find(|a| a["external_id"] == identity["external_id"])
-            {
-                let email = s(account, "email").to_lowercase();
+            if let Some((_, email)) = directory.accounts.iter().find(|(id, _)| id == identity) {
+                let email = email.as_deref().unwrap_or("").to_lowercase();
                 if !email.is_empty()
                     && grant["type"] == "email"
                     && s(grant, "email").eq_ignore_ascii_case(&email)

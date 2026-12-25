@@ -1,9 +1,16 @@
-use crate::db::{Connection, OptionalExtension, params};
+use crate::db::Connection;
 use crate::memory_scope::MemoryScope;
-use crate::store::{self, Principal, Store, decode, one, repo, rows, s};
+use crate::store::{self, Principal, Store, decode, repo, s};
 use crate::{Error, Result, digest, id, integer, native, now, string};
+use graphicle_store::claims::ClaimStore;
+use graphicle_store::memory::{MemoryRecord, MemoryRecords, MemorySources};
+use graphicle_store_sql::{claims::SqlClaims, memory::SqlMemory};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) fn record_value(record: MemoryRecord) -> Value {
+    json!({"id":record.id,"repository_id":record.repository_id,"kind":record.kind,"revision":record.revision,"state":record.state,"title":record.title,"body":record.body,"data":record.data,"created_at":record.created_at,"updated_at":record.updated_at})
+}
 
 pub fn documents(db: &Connection, repository: &Value, p: &Principal) -> Result<Vec<Value>> {
     let mut output = repository_documents(db, repository, true)?;
@@ -24,19 +31,13 @@ pub fn repository_documents(
     repository: &Value,
     content: bool,
 ) -> Result<Vec<Value>> {
-    let identifier = s(repository, "id");
     let mut output = Vec::new();
-    let sql = if content {
-        "SELECT h.path,h.sha256,o.content,b.original_sha,b.parser FROM repo_heads h JOIN repo_objects o ON o.repository_id=h.repository_id AND o.sha256=h.sha256 LEFT JOIN am_binary_heads b ON b.repository_id=h.repository_id AND b.path=h.path AND b.source_sha=h.sha256 WHERE h.repository_id=? ORDER BY h.path"
-    } else {
-        "SELECT h.path,h.sha256,'' AS content,b.original_sha,b.parser FROM repo_heads h JOIN repo_objects o ON o.repository_id=h.repository_id AND o.sha256=h.sha256 LEFT JOIN am_binary_heads b ON b.repository_id=h.repository_id AND b.path=h.path AND b.source_sha=h.sha256 WHERE h.repository_id=? ORDER BY h.path"
-    };
-    for row in rows(db, sql, [identifier])? {
-        let path = s(&row, "path");
+    for file in SqlMemory(db).project_files(s(repository, "id"), content)? {
+        let path = &file.path;
         output.push(json!({"id":format!("file:{path}"),"path":path,"title":path,"source_kind":"repository_file",
-            "sha256":row["sha256"],"snapshot":repository["snapshot"],"version":row["sha256"],
-            "content":row["content"],"recorded_at":null,"observed_at":repository["updated_at"],
-            "authority":"original_repository_source","url":null,"metadata":{"original_sha256":row["original_sha"],"parser":row["parser"]}}));
+            "sha256":file.sha256,"snapshot":repository["snapshot"],"version":file.sha256,
+            "content":file.content,"recorded_at":null,"observed_at":repository["updated_at"],
+            "authority":"original_repository_source","url":null,"metadata":{"original_sha256":file.original_sha,"parser":file.parser}}));
     }
     Ok(output)
 }
@@ -50,17 +51,18 @@ pub fn load_contents(
     documents: &mut [Value],
     wanted: &BTreeSet<String>,
 ) -> Result<()> {
-    let mut load =
-        db.prepare_cached("SELECT content FROM repo_objects WHERE repository_id=? AND sha256=?")?;
-    for document in documents.iter_mut() {
-        if document["source_kind"] != "repository_file" || !wanted.contains(s(document, "id")) {
-            continue;
-        }
-        let content: String = load
-            .query_row(params![s(repository, "id"), s(document, "sha256")], |r| {
-                r.get(0)
-            })
-            .optional()?
+    let is_wanted = |document: &Value| {
+        document["source_kind"] == "repository_file" && wanted.contains(s(document, "id"))
+    };
+    let shas: Vec<String> = documents
+        .iter()
+        .filter(|document| is_wanted(document))
+        .map(|document| s(document, "sha256").to_string())
+        .collect();
+    let texts = SqlMemory(db).file_texts(s(repository, "id"), &shas)?;
+    for document in documents.iter_mut().filter(|document| is_wanted(document)) {
+        let content = texts
+            .get(s(document, "sha256"))
             .ok_or_else(|| Error::bad("Source unavailable"))?;
         if graphicle_memory::text::sha256(content.as_bytes()) != s(document, "sha256") {
             return Err(Error::bad("Source integrity check failed"));
@@ -82,34 +84,41 @@ pub fn connector_documents(
     // The Python host's workspace-source links
     // (`repo_evidence_links` over `sources`) are no longer read; nothing in
     // this program writes them. Their tables stay.
-    for mut row in rows(
-        db,
-        "SELECT d.*,c.name AS connector_name,c.kind,c.config,c.last_sync,c.credential_env,p.principals AS synced_principals,p.checked_at AS permission_checked_at,p.complete AS permission_complete,p.generation AS permission_generation FROM am_connector_docs d JOIN am_connectors c ON c.id=d.connector_id LEFT JOIN am_source_permissions p ON p.connector_id=d.connector_id AND p.source_id=d.id WHERE c.repository_id=? AND c.state='active' AND d.present=1 ORDER BY d.connector_id,d.id",
-        [identifier],
-    )? {
+    let mut readable = Vec::new();
+    for source in SqlMemory(db).connector_sources(identifier)? {
+        let mut row = json!({"connector_id":source.connector_id,"id":source.id,"content":source.content,
+            "sha256":source.sha256,"metadata":source.metadata,"acl":source.acl,"generation":source.generation,
+            "connector_name":source.connector_name,"kind":source.kind,"config":source.config,
+            "last_sync":source.last_sync,"credential_env":source.credential_env,
+            "synced_principals":source.synced_principals,"permission_checked_at":source.permission_checked_at,
+            "permission_complete":source.permission_complete,"permission_generation":source.permission_generation});
         decode(&mut row, "acl")?;
         decode(&mut row, "metadata")?;
         decode(&mut row, "config")?;
-        if !acl_allows(&row["acl"], p) {
-            continue;
+        if acl_allows(&row["acl"], p) {
+            readable.push(row);
         }
+    }
+    let credentials_named = |prefix: &str| -> Vec<String> {
+        readable
+            .iter()
+            .filter_map(|row| s(row, "credential_env").strip_prefix(prefix))
+            .map(str::to_string)
+            .collect()
+    };
+    let live = SqlMemory(db).live_credentials(
+        &p.workspace,
+        &credentials_named("secret:"),
+        &credentials_named("oauth:"),
+    )?;
+    for mut row in readable {
         if let Some(secret) = s(&row, "credential_env").strip_prefix("secret:")
-            && one(
-                db,
-                "SELECT id FROM am_secrets WHERE workspace_id=? AND id=?",
-                params![p.workspace, secret],
-            )?
-            .is_none()
+            && !live.secrets.contains(secret)
         {
             continue;
         }
         if let Some(account) = s(&row, "credential_env").strip_prefix("oauth:")
-            && one(
-                db,
-                "SELECT id FROM am_oauth_accounts WHERE workspace_id=? AND id=? AND state='active'",
-                params![p.workspace, account],
-            )?
-            .is_none()
+            && !live.accounts.contains(account)
         {
             continue;
         }
@@ -203,8 +212,9 @@ pub fn reviewed_state_for(
         .collect();
     // Identity review edits graph links without editing memory text/revisions.
     // Include visible links so cached and in-flight answers observe that change.
-    let links: Vec<_> = rows(db,"SELECT l.claim_id,l.subject_id,l.object_id,c.memory_id FROM am_entity_links l JOIN am_claims c ON c.id=l.claim_id AND c.repository_id=l.repository_id WHERE l.repository_id=? ORDER BY l.claim_id,l.subject_id,l.object_id",[s(repository,"id")])?
-        .into_iter().filter(|l|visible.contains(s(l,"memory_id"))).collect();
+    let links: Vec<_> = SqlClaims(db).reviewed_links(s(repository, "id"))?
+        .into_iter().filter(|l|l.memory_id.as_deref().is_some_and(|m|visible.contains(m)))
+        .map(|l|json!({"claim_id":l.claim_id,"subject_id":l.subject_id,"object_id":l.object_id,"memory_id":l.memory_id})).collect();
     Ok(digest(&json!({"memories":memories.iter()
         .filter(|m| m["state"] == "reviewed" || m["state"] == "retired")
         .map(|m|json!([m["id"],m["revision"],m["state"],m["stale"]])).collect::<Vec<_>>(),"entity_links":links})))
@@ -442,11 +452,11 @@ fn list_in(
     include_retired: bool,
     namespace: Option<&str>,
 ) -> Result<Vec<Value>> {
-    let mut values = rows(
-        db,
-        "SELECT * FROM repo_memories WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? ORDER BY updated_at DESC,id",
-        params![s(repository, "id"), namespace],
-    )?;
+    let mut values: Vec<Value> = SqlMemory(db)
+        .records(s(repository, "id"), namespace)?
+        .into_iter()
+        .map(record_value)
+        .collect();
     if values.len() > graphicle_memory::lifecycle::MAX_MEMORIES {
         return Err(Error::bad(format!(
             "Memory count exceeds the {}-record listing bound",
@@ -454,7 +464,6 @@ fn list_in(
         )));
     }
     for row in &mut values {
-        crate::memory_scope::conceal(row);
         decode(row, "data")?;
     }
     let original = values.clone();
@@ -585,23 +594,12 @@ fn save_in(
     state: &str,
     data: &Value,
 ) -> Result<Value> {
-    if title.trim().is_empty()
-        || title.len() > 500
-        || body.trim().is_empty()
-        || body.len() > 64000
-        || !["draft", "reviewed", "retired"].contains(&state)
-    {
-        return Err(Error::bad("Invalid memory title, body or state"));
-    }
+    valid(title, body, state)?;
     let existing = identifier.is_some();
     let identifier = identifier.map(str::to_string).unwrap_or_else(id);
-    let old = one(
-        db,
-        "SELECT * FROM repo_memories WHERE repository_id=? AND id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-        params![repository, identifier, namespace],
-    )?;
+    let old = SqlMemory(db).record(repository, namespace, &identifier)?;
     if let Some(ref row) = old {
-        if expected != row["revision"].as_i64() {
+        if expected != Some(row.revision) {
             return Err(Error::conflict(
                 "Memory changed; review its current revision",
             ));
@@ -614,43 +612,103 @@ fn save_in(
         // the same answer whether it is unknown or belongs to another scope.
         return Err(Error::bad("Memory unavailable"));
     }
-    let revision = old
-        .as_ref()
-        .and_then(|r| r["revision"].as_i64())
-        .unwrap_or(0)
-        + 1;
+    let revision = old.as_ref().map_or(0, |r| r.revision) + 1;
     let stamp = now();
     let created = old
         .as_ref()
-        .map(|r| s(r, "created_at").to_string())
+        .map(|r| r.created_at.clone())
         .unwrap_or(stamp.clone());
-    let written = db.execute("INSERT INTO repo_memories(id,repository_id,kind,revision,state,title,body,data,created_at,updated_at,memory_namespace) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,revision=excluded.revision,state=excluded.state,title=excluded.title,body=excluded.body,data=excluded.data,updated_at=excluded.updated_at WHERE repo_memories.repository_id=excluded.repository_id AND repo_memories.memory_namespace IS NOT DISTINCT FROM excluded.memory_namespace",params![identifier,repository,kind,revision,state,title,body,data.to_string(),created,stamp,namespace])?;
-    if written != 1 {
+    let record = MemoryRecord {
+        id: identifier.clone(),
+        repository_id: repository.to_string(),
+        kind: kind.to_string(),
+        revision,
+        state: state.to_string(),
+        title: title.to_string(),
+        body: body.to_string(),
+        data: data.to_string(),
+        created_at: created,
+        updated_at: stamp,
+    };
+    if SqlMemory(db).write(repository, namespace, std::slice::from_ref(&record))? != 1 {
         return Err(Error::conflict(
             "Memory identifier unavailable in this repository",
         ));
     }
-    let raw = json!({"id":identifier,"repository_id":repository,"kind":kind,"revision":revision,"state":state,"title":title,"body":body,"data":data.to_string(),"created_at":created,"updated_at":stamp});
-    db.execute(
-        "INSERT INTO repo_memory_revisions(memory_id,revision,data,created_at,memory_namespace) VALUES(?,?,?,?,?)",
-        params![identifier, revision, raw.to_string(), stamp, namespace],
-    )?;
+    saved(db, repository, namespace, record, data)
+}
+
+fn valid(title: &str, body: &str, state: &str) -> Result<()> {
+    if title.trim().is_empty()
+        || title.len() > 500
+        || body.trim().is_empty()
+        || body.len() > 64000
+        || !["draft", "reviewed", "retired"].contains(&state)
+    {
+        return Err(Error::bad("Invalid memory title, body or state"));
+    }
+    Ok(())
+}
+
+fn saved(
+    db: &Connection,
+    repository: &str,
+    namespace: Option<&str>,
+    record: MemoryRecord,
+    data: &Value,
+) -> Result<Value> {
     store::invalidate_scope(db, repository, namespace)?;
     let workspace = crate::invalidation::workspace_of(db, repository)?;
-    crate::invalidation::record_memory(db, &workspace, repository, &identifier, data)?;
+    crate::invalidation::record_memory(db, &workspace, repository, &record.id, data)?;
     // Quotes written before their code was projected wait to
     // be pinned to their symbols.
-    crate::symbols::record_pins(db, repository, &identifier, data)?;
+    crate::symbols::record_pins(db, repository, &record.id, data)?;
     store::event_in(
         db,
         repository,
         namespace,
         "memory_saved",
-        json!({"id":identifier,"revision":revision,"state":state}),
+        json!({"id":record.id,"revision":record.revision,"state":record.state}),
     )?;
-    let mut value = raw;
+    let mut value = record_value(record);
     value["data"] = data.clone();
     Ok(value)
+}
+
+/// Create draft observations of `scope` in one write from (title, body, data) items.
+pub fn save_drafts_scoped(
+    db: &Connection,
+    repository: &str,
+    scope: &MemoryScope,
+    items: &[(String, String, Value)],
+) -> Result<Vec<Value>> {
+    let stamp = now();
+    let mut records = Vec::new();
+    for (title, body, data) in items {
+        valid(title, body, "draft")?;
+        records.push(MemoryRecord {
+            id: id(),
+            repository_id: repository.to_string(),
+            kind: "observation".into(),
+            revision: 1,
+            state: "draft".into(),
+            title: title.clone(),
+            body: body.clone(),
+            data: data.to_string(),
+            created_at: stamp.clone(),
+            updated_at: stamp.clone(),
+        });
+    }
+    if SqlMemory(db).write(repository, scope.bind(), &records)? != records.len() {
+        return Err(Error::conflict(
+            "Memory identifier unavailable in this repository",
+        ));
+    }
+    records
+        .into_iter()
+        .zip(items)
+        .map(|(record, (_, _, data))| saved(db, repository, scope.bind(), record, data))
+        .collect()
 }
 pub fn read_source(doc: &Value, args: &Value) -> Result<Value> {
     let text = s(doc, "content");
@@ -684,91 +742,105 @@ pub fn read_source(doc: &Value, args: &Value) -> Result<Value> {
     Ok(result)
 }
 
+fn note_plan(
+    db: &Connection,
+    repository: &Value,
+    p: &Principal,
+    args: &Value,
+    docs: &[Value],
+) -> Result<(Value, Option<Value>)> {
+    let paths = args["dependencies"].as_array().cloned().unwrap_or_default();
+    let mut files = BTreeMap::new();
+    for value in &paths {
+        let path = value
+            .as_str()
+            .ok_or_else(|| Error::bad("Expected dependency paths"))?;
+        let source = docs
+            .iter()
+            .find(|s| s["id"] == format!("file:{path}"))
+            .ok_or_else(|| Error::bad("Dependency not in current sources"))?;
+        files.insert(path.to_string(), source["sha256"].clone());
+    }
+    let evidence = args["evidence"].as_array().cloned().unwrap_or_default();
+    let identifier = s(repository, "id");
+    let mut data = dependencies(db, identifier, &evidence, docs)?;
+    // Symbols named by stable id, or by path and
+    // qualified name; files named as a whole keep the file rule.
+    let named = match args.get("symbols") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => return Err(Error::bad("symbols must be a list")),
+    };
+    crate::symbols::name(db, identifier, &named, docs, &mut data)?;
+    let named_files: Vec<String> = files.keys().cloned().collect();
+    data["dependencies"].as_object_mut().unwrap().extend(files);
+    crate::symbols::name_files(&mut data, &named_files);
+    data["notes"] = json!({});
+    data["authority"] = json!("member_reviewed_statement");
+    data["maintainer"] = json!(args["maintainer"].as_str().unwrap_or("Member"));
+    crate::structured_memory::attach(db, identifier, p.memory_scope(), args, &mut data)?;
+    let replaced = if args.get("supersedes").is_some() {
+        crate::structured_memory::replacement(
+            args,
+            &mut data,
+            &list_of_scoped(db, repository, docs, true, p.memory_scope())?,
+        )?
+    } else {
+        None
+    };
+    Ok((data, replaced))
+}
+
 impl Store {
     pub fn note(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace, token, "approve", |db, p| {
-            let repository = repo(db, p, string(args, "repository_id", 100)?)?;
-            let docs = documents(db, &repository, p)?;
-            let paths = args["dependencies"].as_array().cloned().unwrap_or_default();
-            let mut files = BTreeMap::new();
-            for value in &paths {
-                let path = value
-                    .as_str()
-                    .ok_or_else(|| Error::bad("Expected dependency paths"))?;
-                let source = docs
-                    .iter()
-                    .find(|s| s["id"] == format!("file:{path}"))
-                    .ok_or_else(|| Error::bad("Dependency not in current sources"))?;
-                files.insert(path.to_string(), source["sha256"].clone());
-            }
-            let evidence = args["evidence"].as_array().cloned().unwrap_or_default();
-            let identifier = s(&repository, "id");
-            let mut data = dependencies(db, identifier, &evidence, &docs)?;
-            // Symbols named by stable id, or by path and
-            // qualified name; files named as a whole keep the file rule.
-            let named = match args.get("symbols") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(Value::Array(items)) => items.clone(),
-                Some(_) => return Err(Error::bad("symbols must be a list")),
-            };
-            crate::symbols::name(db, identifier, &named, &docs, &mut data)?;
-            let named_files: Vec<String> = files.keys().cloned().collect();
-            data["dependencies"].as_object_mut().unwrap().extend(files);
-            crate::symbols::name_files(&mut data, &named_files);
-            data["notes"] = json!({});
-            data["authority"] = json!("member_reviewed_statement");
-            data["maintainer"] = json!(args["maintainer"].as_str().unwrap_or("Member"));
-            crate::structured_memory::attach(
-                db,
-                s(&repository, "id"),
-                p.memory_scope(),
-                args,
-                &mut data,
-            )?;
-            let replaced = if args.get("supersedes").is_some() {
-                crate::structured_memory::replacement(
-                    args,
-                    &mut data,
-                    &list_of_scoped(db, &repository, &docs, true, p.memory_scope())?,
-                )?
-            } else {
-                None
-            };
-            let result = save_scoped(
-                db,
-                s(&repository, "id"),
-                p.memory_scope(),
-                args["memory_id"].as_str(),
-                args["expected_revision"].as_i64(),
-                args["kind"].as_str().unwrap_or("note"),
-                string(args, "title", 500)?,
-                string(args, "body", 64000)?,
-                "reviewed",
-                &data,
-            )?;
-            if let Some(old) = replaced {
-                crate::structured_memory::close_replaced(
+        self.write_as(
+            &crate::store::read_scope(workspace, token, "approve"),
+            |db, p| {
+                let repository = repo(db, p, string(args, "repository_id", 100)?)?;
+                let docs = documents(db, &repository, p)?;
+                let (data, replaced) = note_plan(db, &repository, p, args, &docs)?;
+                let result = save_scoped(
                     db,
                     s(&repository, "id"),
                     p.memory_scope(),
-                    &old,
-                    &result,
+                    args["memory_id"].as_str(),
+                    args["expected_revision"].as_i64(),
+                    args["kind"].as_str().unwrap_or("note"),
+                    string(args, "title", 500)?,
+                    string(args, "body", 64000)?,
+                    "reviewed",
+                    &data,
                 )?;
-            }
-            Ok(result)
-        })
+                if let Some(old) = replaced {
+                    crate::structured_memory::close_replaced(
+                        db,
+                        s(&repository, "id"),
+                        p.memory_scope(),
+                        &old,
+                        &result,
+                    )?;
+                }
+                Ok(result)
+            },
+        )
     }
     pub fn refresh_context(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace, token, "read", |db, p| {
-            let repository = repo(db, p, string(args, "repository_id", 100)?)?;
-            prepare_refresh(db, &repository, p, string(args, "memory_id", 100)?)
-        })
+        self.write_as(
+            &crate::store::read_scope(workspace, token, "read"),
+            |db, p| {
+                let repository = repo(db, p, string(args, "repository_id", 100)?)?;
+                prepare_refresh(db, &repository, p, string(args, "memory_id", 100)?)
+            },
+        )
     }
     pub fn review_memory(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace, token, "approve", |db, p| {
-            let repository = repo(db, p, string(args, "repository_id", 100)?)?;
-            apply_review(db, &repository, p, args, None)
-        })
+        self.write_as(
+            &crate::store::read_scope(workspace, token, "approve"),
+            |db, p| {
+                let repository = repo(db, p, string(args, "repository_id", 100)?)?;
+                apply_review(db, &repository, p, args, None)
+            },
+        )
     }
 }
 

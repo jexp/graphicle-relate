@@ -1,12 +1,20 @@
 //! Grounded interpretation drafts and explicitly reviewed temporal revisions.
-use crate::db::{Connection, params};
-use crate::{Error, Result, digest, id, native, now, string};
+use crate::db::Connection;
+use crate::{Error, Result, digest, native, now, string};
 use crate::{
     memory,
-    store::{Principal, Store, decode, one, repo, rows, s},
+    store::{Principal, Store, decode, repo, s},
 };
+use graphicle_store::claims::{Approval, ClaimDraft, ClaimEntities, ClaimRow, ClaimStore, Entity};
+use graphicle_store::memory::MemoryRecords;
+use graphicle_store_sql::{claims::SqlClaims, memory::SqlMemory};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+fn claim_value(row: ClaimRow) -> Value {
+    json!({"id":row.id,"repository_id":row.repository_id,"memory_id":row.memory_id,"state":row.state,
+        "data":row.data,"source_state":row.source_state,"created_at":row.created_at,"updated_at":row.updated_at})
+}
 
 pub fn current(db: &Connection, repository: &Value, p: &Principal) -> Result<Vec<Value>> {
     let memories = memory::list(db, repository, p, true)?;
@@ -16,13 +24,9 @@ pub fn current(db: &Connection, repository: &Value, p: &Principal) -> Result<Vec
         .map(|m| (s(m, "id"), m))
         .collect();
     let mut output = Vec::new();
-    for mut row in rows(
-        db,
-        "SELECT * FROM am_claims WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? AND state='active' ORDER BY id",
-        params![s(repository, "id"), p.memory_scope().bind()],
-    )? {
+    for row in SqlClaims(db).active(s(repository, "id"), p.memory_scope().bind())? {
+        let mut row = claim_value(row);
         if let Some(memory) = allowed.get(s(&row, "memory_id")) {
-            crate::memory_scope::conceal(&mut row);
             decode(&mut row, "data")?;
             row["memory_revision"] = memory["revision"].clone();
             output.push(row);
@@ -54,18 +58,33 @@ pub fn propose(
         .cloned()
         .collect();
     let source_state = memory::state(&read);
+    let claims_checked = checked["claims"].as_array().unwrap();
+    let namespace = p.memory_scope().bind();
+    let claim_ids: Vec<String> = claims_checked
+        .iter()
+        .map(|claim| {
+            namespace
+                .map(|namespace| {
+                    digest(
+                        &json!({"namespace":namespace,"repository":identifier,"claim":claim["id"]}),
+                    )
+                })
+                .unwrap_or_else(|| s(claim, "id").to_string())
+        })
+        .collect();
+    let prior: BTreeMap<String, (Option<String>, String)> = SqlClaims(db)
+        .existing(identifier, namespace, &claim_ids)?
+        .into_iter()
+        .map(|c| (c.id, (c.memory_id, c.state)))
+        .collect();
     let mut output = Vec::new();
-    for claim in checked["claims"].as_array().unwrap() {
-        let owned = p.memory_scope().bind().map(|namespace| {
-            digest(&json!({"namespace":namespace,"repository":identifier,"claim":claim["id"]}))
-        });
-        let claim_id = owned.as_deref().unwrap_or_else(|| s(claim, "id"));
-        if let Some(prior) = one(
-            db,
-            "SELECT memory_id,state FROM am_claims WHERE repository_id=? AND id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-            params![identifier, claim_id, p.memory_scope().bind()],
-        )? {
-            output.push(json!({"claim_id":claim_id,"memory_id":prior["memory_id"],"state":prior["state"],"replayed":true}));
+    let mut items = Vec::new();
+    let mut pending = Vec::new();
+    for (claim, claim_id) in claims_checked.iter().zip(&claim_ids) {
+        if let Some((memory_id, state)) = prior.get(claim_id) {
+            output.push(
+                json!({"claim_id":claim_id,"memory_id":memory_id,"state":state,"replayed":true}),
+            );
             continue;
         }
         let mut data =
@@ -107,37 +126,27 @@ pub fn propose(
             body.push_str(&format!("\nValid until: {}", s(claim, "invalid_at")));
         }
         let title = graphicle_memory::text::prefix(&title, 120, 500);
-        let draft = memory::save_scoped(
-            db,
-            identifier,
-            p.memory_scope(),
-            None,
-            None,
-            "observation",
-            &title,
-            &body,
-            "draft",
-            &data,
-        )?;
+        items.push((title, body, data.clone()));
         let mut persisted = claim.clone();
         persisted["knowledge_at"] = json!(now());
         persisted["target_revision"] = data["target_revision"].clone();
-        db.execute(
-            "INSERT INTO am_claims(id,repository_id,memory_id,state,data,source_state,created_at,updated_at,memory_namespace) VALUES(?,?,?,?,?,?,?,?,?)",
-            params![
-                claim_id,
-                identifier,
-                s(&draft, "id"),
-                "draft",
-                persisted.to_string(),
-                source_state,
-                now(),
-                now(),
-                p.memory_scope().bind()
-            ],
-        )?;
-        output.push(json!({"claim_id":claim_id,"memory_id":draft["id"],"revision":draft["revision"],"state":"draft","action":claim["action"]}));
+        pending.push((output.len(), claim, claim_id.clone(), persisted));
+        output.push(Value::Null);
     }
+    let drafts = memory::save_drafts_scoped(db, identifier, p.memory_scope(), &items)?;
+    let stamp = now();
+    let mut rows = Vec::new();
+    for ((at, claim, claim_id, persisted), draft) in pending.into_iter().zip(&drafts) {
+        rows.push(ClaimDraft {
+            id: claim_id.clone(),
+            memory_id: s(draft, "id").to_string(),
+            data: persisted.to_string(),
+            source_state: source_state.clone(),
+            stamp: stamp.clone(),
+        });
+        output[at] = json!({"claim_id":claim_id,"memory_id":draft["id"],"revision":draft["revision"],"state":"draft","action":claim["action"]});
+    }
+    SqlClaims(db).insert_drafts(identifier, namespace, &rows)?;
     Ok(
         json!({"drafts":output,"quotes_validated":true,"semantic_entailment_verified":false,"approval_required":true}),
     )
@@ -151,46 +160,36 @@ pub fn apply_memory_review(
     decision: &str,
 ) -> Result<()> {
     let namespace = scope.bind();
-    let Some(mut claim) = one(
-        db,
-        "SELECT * FROM am_claims WHERE repository_id=? AND memory_id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-        params![repository, draft_id, scope.bind()],
-    )?
-    else {
+    let claims = SqlClaims(db);
+    let Some(claim) = claims.by_memory(repository, namespace, draft_id)? else {
         return Ok(());
     };
-    decode(&mut claim, "data")?;
-    let mut data = claim["data"].clone();
+    let mut data: Value = serde_json::from_str(&claim.data)?;
     if decision != "approve" {
-        db.execute(
-            "UPDATE am_claims SET state='rejected',updated_at=? WHERE id=?",
-            params![now(), s(&claim, "id")],
-        )?;
+        claims.reject(&claim.id, &now())?;
         return Ok(());
     }
     let action = s(&data, "action").to_string();
     let stamp = now();
     if let Some(target) = data["target_id"].as_str() {
-        let mut old = one(
-            db,
-            "SELECT * FROM am_claims WHERE repository_id=? AND id=? AND memory_namespace IS NOT DISTINCT FROM ? AND state='active'",
-            params![repository, target, namespace],
-        )?
-        .ok_or_else(|| Error::conflict("Claim target is no longer current"))?;
-        decode(&mut old, "data")?;
-        let mut memory = one(
-            db,
-            "SELECT * FROM repo_memories WHERE repository_id=? AND id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-            params![repository, s(&old, "memory_id"), namespace],
-        )?
-        .ok_or_else(|| Error::conflict("Target memory disappeared"))?;
+        let old = claims
+            .active_by_id(repository, namespace, target)?
+            .ok_or_else(|| Error::conflict("Claim target is no longer current"))?;
+        let mut old_data: Value = serde_json::from_str(&old.data)?;
+        let old_memory = old.memory_id.clone().unwrap_or_default();
+        let memories = SqlMemory(db);
+        let mut memory = memory::record_value(
+            memories
+                .record(repository, namespace, &old_memory)?
+                .ok_or_else(|| Error::conflict("Target memory disappeared"))?,
+        );
         decode(&mut memory, "data")?;
         if memory["revision"] != data["target_revision"]["revision"] {
             return Err(Error::conflict("Target revision changed before approval"));
         }
         if ["SUPERSEDE", "CORRECT", "RETRACT"].contains(&action.as_str()) {
-            let mut old_data = memory["data"].clone();
-            old_data["retirement"] = json!({"action":action,"by_claim":claim["id"],"knowledge_at":stamp,"valid_at":data["valid_at"]});
+            let mut retired = memory["data"].clone();
+            retired["retirement"] = json!({"action":action,"by_claim":claim.id,"knowledge_at":stamp,"valid_at":data["valid_at"]});
             memory::save_scoped(
                 db,
                 repository,
@@ -201,52 +200,33 @@ pub fn apply_memory_review(
                 s(&memory, "title"),
                 s(&memory, "body"),
                 "retired",
-                &old_data,
+                &retired,
             )?;
-            old["data"]["retired_at"] = json!(stamp);
-            old["data"]["retirement_action"] = json!(action);
+            old_data["retired_at"] = json!(stamp);
+            old_data["retirement_action"] = json!(action);
             if action == "SUPERSEDE" && !data["valid_at"].is_null() {
-                old["data"]["invalid_at"] = data["valid_at"].clone();
+                old_data["invalid_at"] = data["valid_at"].clone();
             }
-            db.execute(
-                "UPDATE am_claims SET state='retired',data=?,updated_at=? WHERE id=?",
-                params![old["data"].to_string(), stamp, s(&old, "id")],
-            )?;
-            db.execute(
-                "INSERT INTO am_claim_events(id,repository_id,claim_id,action,data,created_at,memory_namespace) VALUES(?,?,?,?,?,?,?)",
-                params![
-                    id(),
-                    repository,
-                    s(&old, "id"),
-                    "RETIRE",
-                    old["data"].to_string(),
-                    stamp,
-                    namespace
-                ],
+            claims.retire(
+                repository,
+                namespace,
+                &old.id,
+                &old_data.to_string(),
+                &stamp,
             )?;
         }
-        // Target history remains provenance, without a live freshness dependency
-        // on a fact that this revision deliberately superseded.
-        if let Some(mut memory) = one(
-            db,
-            "SELECT * FROM repo_memories WHERE repository_id=? AND id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-            params![repository, result_id, namespace],
-        )? {
-            decode(&mut memory, "data")?;
-            crate::memory_scope::conceal(&mut memory);
-            if let Some(notes) = memory["data"]["notes"].as_object_mut() {
-                notes.remove(s(&old, "memory_id"));
+        if let Some(result) = memories.record(repository, namespace, result_id)? {
+            let mut result = memory::record_value(result);
+            decode(&mut result, "data")?;
+            if let Some(notes) = result["data"]["notes"].as_object_mut() {
+                notes.remove(&old_memory);
             }
-            memory["data"]["historical_target"] = data["target_revision"].clone();
-            db.execute(
-                "UPDATE repo_memories SET data=? WHERE id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-                params![memory["data"].to_string(), result_id, namespace],
-            )?;
-            let mut journal = memory.clone();
-            journal["data"] = json!(memory["data"].to_string());
-            db.execute(
-                "UPDATE repo_memory_revisions SET data=? WHERE memory_id=? AND revision=? AND memory_namespace IS NOT DISTINCT FROM ?",
-                params![journal.to_string(), result_id, memory["revision"].as_i64(), namespace],
+            result["data"]["historical_target"] = data["target_revision"].clone();
+            memories.rewrite_data(
+                repository,
+                namespace,
+                result_id,
+                &result["data"].to_string(),
             )?;
         }
     }
@@ -256,59 +236,46 @@ pub fn apply_memory_review(
     } else {
         "active"
     };
-    db.execute(
-        "UPDATE am_claims SET memory_id=?,state=?,data=?,updated_at=? WHERE id=?",
-        params![result_id, state, data.to_string(), stamp, s(&claim, "id")],
-    )?;
-    db.execute(
-        "INSERT INTO am_claim_events(id,repository_id,claim_id,action,data,created_at,memory_namespace) VALUES(?,?,?,?,?,?,?)",
-        params![
-            id(),
-            repository,
-            s(&claim, "id"),
-            action,
-            data.to_string(),
-            stamp,
-            namespace
-        ],
-    )?;
-    if state == "active" {
-        let mut entities = Vec::new();
-        for facet in ["subject", "object"] {
+    let entities = if state == "active" {
+        let provenance = data["evidence"]
+            .as_array()
+            .unwrap()
+            .first()
+            .map(|v| v["id"].clone());
+        let entity = |facet: &str| {
             let name = s(&data, facet);
-            let provenance = data["evidence"]
-                .as_array()
-                .unwrap()
-                .first()
-                .map(|v| v["id"].clone());
-            let entity_id = if namespace.is_some() {
-                digest(
-                    &json!({"repository":repository,"memory_namespace":namespace,"name":name,"speaker":data["speaker"],"source":provenance}),
-                )
+            let identity = if namespace.is_some() {
+                json!({"repository":repository,"memory_namespace":namespace,"name":name,"speaker":data["speaker"],"source":provenance})
             } else {
-                digest(
-                    &json!({"repository":repository,"name":name,"speaker":data["speaker"],"source":provenance}),
-                )
+                json!({"repository":repository,"name":name,"speaker":data["speaker"],"source":provenance})
             };
-            db.execute(
-                "INSERT INTO am_entities(id,repository_id,name,kind,data,created_at,memory_namespace) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
-                params![
-                    entity_id,
-                    repository,
-                    name,
-                    "source_scoped",
-                    json!({"speaker":data["speaker"],"source":provenance}).to_string(),
-                    stamp,
-                    namespace
-                ],
-            )?;
-            entities.push(entity_id);
-        }
-        db.execute(
-            "INSERT INTO am_entity_links(repository_id,claim_id,subject_id,object_id,memory_namespace) VALUES(?,?,?,?,?) ON CONFLICT(repository_id,claim_id) DO UPDATE SET subject_id=excluded.subject_id,object_id=excluded.object_id WHERE am_entity_links.memory_namespace IS NOT DISTINCT FROM excluded.memory_namespace",
-            params![repository, s(&claim, "id"), entities[0], entities[1], namespace],
-        )?;
-    }
+            Entity {
+                id: digest(&identity),
+                name: name.to_string(),
+                kind: "source_scoped".into(),
+                data: json!({"speaker":data["speaker"],"source":provenance}).to_string(),
+            }
+        };
+        Some(ClaimEntities {
+            subject: entity("subject"),
+            object: entity("object"),
+        })
+    } else {
+        None
+    };
+    claims.approve(
+        repository,
+        namespace,
+        &Approval {
+            claim_id: claim.id.clone(),
+            memory_id: result_id.to_string(),
+            state: state.into(),
+            action,
+            data: data.to_string(),
+            stamp,
+            entities,
+        },
+    )?;
     Ok(())
 }
 pub fn prepare(db: &Connection, repository: &Value, p: &Principal, args: &Value) -> Result<Value> {
@@ -360,10 +327,12 @@ impl Store {
         args: &Value,
         propose_draft: bool,
     ) -> Result<Value> {
-        self.authorized(
-            workspace,
-            token,
-            if propose_draft { "propose" } else { "read" },
+        self.write_as(
+            &crate::store::read_scope(
+                workspace,
+                token,
+                if propose_draft { "propose" } else { "read" },
+            ),
             |db, p| {
                 let repository = repo(db, p, string(args, "repository_id", 100)?)?;
                 let prepared = prepare(db, &repository, p, args)?;
@@ -389,7 +358,7 @@ impl Store {
     }
 
     pub fn claim_history(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace, token, "read", |db, p| {
+        self.write_as(&crate::store::read_scope(workspace, token, "read"), |db, p| {
             let repository = repo(db, p, string(args, "repository_id", 100)?)?;
             let memories = memory::list(db, &repository, p, true)?;
             let mut claims = Vec::new();
@@ -403,21 +372,27 @@ impl Store {
                 .map(graphicle_memory::temporal::instant)
                 .transpose()
                 .map_err(Error::bad)?;
-            for mut row in rows(
-                db,
-                "SELECT * FROM am_claims WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? ORDER BY created_at,id",
-                params![s(&repository, "id"), p.memory_scope().bind()],
-            )? {
+            let store = SqlClaims(db);
+            let namespace = p.memory_scope().bind();
+            let mut events: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            if known_at.is_some() {
+                for event in store.events(s(&repository, "id"), namespace)? {
+                    events.entry(event.claim_id.clone()).or_default().push(
+                        json!({"action":event.action,"data":event.data,"created_at":event.created_at}),
+                    );
+                }
+            }
+            for row in store.all(s(&repository, "id"), namespace)? {
+                let mut row = claim_value(row);
                 if !memories.iter().any(|m| m["id"] == row["memory_id"]) {
                     continue;
                 }
-                crate::memory_scope::conceal(&mut row);
                 decode(&mut row, "data")?;
                 // Reconstruct the knowledge view from immutable events. The
                 // current row may contain an invalidation learned much later.
                 if let Some(at) = known_at {
                     let mut selected=None;
-                    for mut event in rows(db,"SELECT action,data,created_at FROM am_claim_events WHERE repository_id=? AND claim_id=? AND memory_namespace IS NOT DISTINCT FROM ? ORDER BY created_at,rowid",params![s(&repository,"id"),s(&row,"id"),p.memory_scope().bind()])? {
+                    for mut event in events.remove(s(&row, "id")).unwrap_or_default() {
                         if graphicle_memory::temporal::instant(s(&event,"created_at")).map_err(Error::bad)?<=at {
                             decode(&mut event,"data")?;selected=Some(event);
                         }

@@ -1,13 +1,14 @@
 //! Redis/Valkey inference dispatch. The coordinator alone owns sources, permissions and commits.
 //! Consumers receive bounded inference requests, never workspace capabilities or provider secrets.
-use crate::db::params;
 use crate::{
     Error, Result, digest, id,
     jobs::{self, Job, Worker},
     model,
-    store::{Store, decode, one, repo, s},
+    store::{Store, repo, s},
     string,
 };
+use graphicle_store::caches::VectorIndex;
+use graphicle_store::jobs::JobQueue;
 use redis::{
     AsyncCommands,
     streams::{StreamAutoClaimReply, StreamReadReply},
@@ -72,14 +73,14 @@ fn queue_error(_: redis::RedisError) -> Error {
     Error::bad("Queue operation failed")
 }
 pub fn configure(store: &Store, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-    store.authorized(workspace, token, "admin", |db, p| {
+    store.write_as(&crate::store::read_scope(workspace, token, "admin"), |db, p| {
         repo(db, p, string(args, "repository_id", 100)?)?;
         Ok(())
     })?;
     let queue: Queue = serde_json::from_value(args["config"].clone())?;
     validate(&queue)?;
     store.resolve_credential(workspace, &queue.credential_ref)?;
-    store.authorized(workspace,token,"admin",|db,p|{let repository=repo(db,p,string(args,"repository_id",100)?)?;db.execute("INSERT INTO am_backends VALUES(?,?,?) ON CONFLICT(repository_id,kind) DO UPDATE SET config=excluded.config",params![s(&repository,"id"),"redis",serde_json::to_string(&queue)?])?;Ok(json!({"configured":true,"dispatch":"explicit per job","source_authority":"coordinator"}))})
+    store.write_as(&crate::store::read_scope(workspace, token, "admin"), |db,p|{let repository=repo(db,p,string(args,"repository_id",100)?)?;db.set_backend_config(s(&repository,"id"),"redis",&serde_json::to_string(&queue)?)?;Ok(json!({"configured":true,"dispatch":"explicit per job","source_authority":"coordinator"}))})
 }
 #[derive(Serialize, Deserialize)]
 struct Request {
@@ -103,15 +104,11 @@ pub async fn generate(
     schema: &Value,
     output_limit: usize,
 ) -> Result<model::Reply> {
-    let queue: Queue = jobs::guarded(&worker.store, job, |db, _, _| {
-        let mut row = one(
-            db,
-            "SELECT config FROM am_backends WHERE repository_id=? AND kind='redis'",
-            [&job.repository],
-        )?
-        .ok_or_else(|| Error::bad("Configure a distributed queue for this project"))?;
-        decode(&mut row, "config")?;
-        Ok(serde_json::from_value(row["config"].clone())?)
+    let queue: Queue = jobs::read(&worker.store, job, |db, _, _| {
+        let config = db
+            .backend_config(&job.repository, "redis")?
+            .ok_or_else(|| Error::bad("Configure a distributed queue for this project"))?;
+        Ok(serde_json::from_str(&config)?)
     })?;
     let password = worker
         .store
@@ -167,7 +164,12 @@ pub async fn generate(
         .map_err(queue_error)?;
     let start = Instant::now();
     loop {
-        if let Err(error) = jobs::guarded(&worker.store, job, |db, _, _| jobs::renew(db, job)) {
+        let renewed = worker
+            .store
+            .job_queue()
+            .heartbeat(&job.id, jobs::leased_by(job))
+            .map_err(jobs::edge);
+        if let Err(error) = renewed {
             let _: std::result::Result<usize, _> = conn.del(&task_key).await;
             return Err(error);
         }

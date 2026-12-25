@@ -42,12 +42,12 @@
 //!   store; the engine's opt-in query log (`GRAPHICLE_QUERY_LOG*`), when set
 //!   in the server's environment, also records `query_graph` questions, as
 //!   it does for `graphicle graph serve`.
-use crate::db::{Connection, params};
+use crate::db::Connection;
 use crate::{
     Error, Result, code_graph_arm,
     extension::McpTool,
     graph_projection,
-    store::{Principal, Store, one, repo, s},
+    store::{Principal, Store, repo, s},
     string,
 };
 use graphicle::{
@@ -56,6 +56,7 @@ use graphicle::{
     serve_search::{label, neighbors},
 };
 use graphicle_memory::graph::span;
+use graphicle_store::{episode::EpisodeStore, symbols::SymbolIndex};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
@@ -252,12 +253,11 @@ fn reading(
             graph_projection::resolve_episode(db, &p.workspace, repository, selector)?
         }
         None if graph_projection::is_recorded(db, repository, &current)? => current.clone(),
-        None => match one(
-            db,
-            "SELECT episode FROM gf_episodes WHERE repository_id=? ORDER BY sequence DESC LIMIT 1",
-            [repository],
+        None => match db.latest(
+            &graph_projection::scope(&p.workspace, repository),
+            repository,
         )? {
-            Some(row) => s(&row, "episode").to_string(),
+            Some(latest) => latest,
             None => {
                 let state = crate::jobs::projection_state(db, repository, &current)?;
                 return Err(Error::bad(format!(
@@ -405,59 +405,62 @@ pub fn call(store: &Store, workspace: &str, token: &str, args: &Value) -> Result
         )));
     }
     let engine = engine_arguments(args);
-    store.authorized_read(workspace, token, "read", |db, p| {
-        let repository = repo(db, p, string(args, "repository_id", 100)?)?;
-        let identifier = s(&repository, "id");
-        let as_of = match args.get("as_of") {
-            None | Some(Value::Null) => None,
-            Some(_) => Some(string(args, "as_of", 128)?),
-        };
-        let reading = reading(db, p, identifier, as_of)?;
-        let resident = resident(db, identifier, &reading.episode)?;
-        let text = graphicle::serve::call_graph_tool(&resident.context, tool, &engine, None)?;
-        let named = named_nodes(&resident, tool, &engine, &text);
-        let omitted = named.nodes.len().saturating_sub(CITED_LIMIT);
-        // Under a lag (or `as_of`), whether a relation read from an unchanged
-        // file reaches each node the answer reaches through a relation.
-        let checks = (reading.episode != reading.current).then(|| {
-            relation_checks(&resident.context.graph, &named, |path| {
-                reading.current_file(path)
-            })
-        });
-        let mut contents = HashMap::new();
-        let mut nodes = named
-            .nodes
-            .iter()
-            .take(CITED_LIMIT)
-            .map(|&i| {
-                let mut fact = citation(db, identifier, &resident, &reading, i, &mut contents)?;
-                if let Some(checked) = checks.as_ref().and_then(|checks| checks.get(&i)) {
-                    fact["relation_checked"] = json!(checked);
-                }
-                Ok(fact)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        // The symbol `get_node` describes, with what links to it.
-        if tool == "get_node" {
-            crate::symbol_links::attach(db, p, &repository, &mut nodes)?;
-        }
-        let mut reply = json!({"tool":tool,"text":text,"repo":identifier,
+    store.read_as(
+        &crate::store::read_scope(workspace, token, "read"),
+        |db, p| {
+            let repository = repo(db, p, string(args, "repository_id", 100)?)?;
+            let identifier = s(&repository, "id");
+            let as_of = match args.get("as_of") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(string(args, "as_of", 128)?),
+            };
+            let reading = reading(db, p, identifier, as_of)?;
+            let resident = resident(db, identifier, &reading.episode)?;
+            let text = graphicle::serve::call_graph_tool(&resident.context, tool, &engine, None)?;
+            let named = named_nodes(&resident, tool, &engine, &text);
+            let omitted = named.nodes.len().saturating_sub(CITED_LIMIT);
+            // Under a lag (or `as_of`), whether a relation read from an unchanged
+            // file reaches each node the answer reaches through a relation.
+            let checks = (reading.episode != reading.current).then(|| {
+                relation_checks(&resident.context.graph, &named, |path| {
+                    reading.current_file(path)
+                })
+            });
+            let mut contents = HashMap::new();
+            let mut nodes = named
+                .nodes
+                .iter()
+                .take(CITED_LIMIT)
+                .map(|&i| {
+                    let mut fact = citation(db, identifier, &resident, &reading, i, &mut contents)?;
+                    if let Some(checked) = checks.as_ref().and_then(|checks| checks.get(&i)) {
+                        fact["relation_checked"] = json!(checked);
+                    }
+                    Ok(fact)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            // The symbol `get_node` describes, with what links to it.
+            if tool == "get_node" {
+                crate::symbol_links::attach(db, p, &repository, &mut nodes)?;
+            }
+            let mut reply = json!({"tool":tool,"text":text,"repo":identifier,
             "episode":reading.episode,"current_episode":reading.current,"episode_lag":reading.lag(),
             "nodes":nodes});
-        if let Some(selector) = as_of {
-            reply["as_of"] = json!(selector);
-        }
-        if omitted > 0 {
-            reply["nodes_omitted"] = json!(omitted);
-        }
-        if named.unmatched > 0 {
-            reply["nodes_unmatched"] = json!(named.unmatched);
-        }
-        if let Some(checks) = &checks {
-            reply["relations_unchecked"] = json!(checks.values().filter(|c| !**c).count());
-        }
-        Ok(reply)
-    })
+            if let Some(selector) = as_of {
+                reply["as_of"] = json!(selector);
+            }
+            if omitted > 0 {
+                reply["nodes_omitted"] = json!(omitted);
+            }
+            if named.unmatched > 0 {
+                reply["nodes_unmatched"] = json!(named.unmatched);
+            }
+            if let Some(checks) = &checks {
+                reply["relations_unchecked"] = json!(checks.values().filter(|c| !**c).count());
+            }
+            Ok(reply)
+        },
+    )
 }
 
 /// The short block that follows the engine's text in a graph tool's
@@ -634,8 +637,9 @@ pub fn pull_request(
         return Err(Error::bad("Unknown pull-request tool"));
     }
     let impact = tool != "list_prs";
-    let (identifier, episode, resident) =
-        store.authorized_read(workspace, token, "read", |db, p| {
+    let (identifier, episode, resident) = store.read_as(
+        &crate::store::read_scope(workspace, token, "read"),
+        |db, p| {
             let repository = repo(db, p, repository)?;
             let identifier = s(&repository, "id").to_string();
             if !impact {
@@ -644,7 +648,8 @@ pub fn pull_request(
             let reading = reading(db, p, &identifier, None)?;
             let resident = resident(db, &identifier, &reading.episode)?;
             Ok((identifier, Some(reading.episode), Some(resident)))
-        })?;
+        },
+    )?;
     // `gh` may take its time: outside the store's read transaction.
     let arguments = engine_arguments(args);
     let text = match &resident {
@@ -677,7 +682,7 @@ pub fn read_resource(
     repository: &str,
     uri: &str,
 ) -> Result<String> {
-    store.authorized_read(workspace, token, "read", |db, p| {
+    store.read_as(&crate::store::read_scope(workspace, token, "read"), |db, p| {
         let repository = repo(db, p, repository)?;
         let identifier = s(&repository, "id");
         let reading = reading(db, p, identifier, None)?;
@@ -1169,13 +1174,12 @@ fn citation(
     let content = match contents.get(&path) {
         Some(content) => content.clone(),
         None => {
-            let content = one(
-                db,
-                "SELECT content FROM repo_objects WHERE repository_id=? AND sha256=?",
-                params![repository, sha],
-            )?
-            .map(|row| s(&row, "content").to_string())
-            .filter(|content| graphicle_memory::text::sha256(content.as_bytes()) == sha);
+            let content = db
+                .object_contents(repository, &BTreeSet::from([sha.clone()]))?
+                .into_iter()
+                .next()
+                .map(|(_, content)| content)
+                .filter(|content| graphicle_memory::text::sha256(content.as_bytes()) == sha);
             contents.insert(path.clone(), content.clone());
             content
         }

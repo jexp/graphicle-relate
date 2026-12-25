@@ -1,8 +1,9 @@
-use crate::db::{Connection, params};
+use crate::db::Connection;
 use crate::memory;
-use crate::store::{Principal, Store, decode, one, repo, rows, s};
+use crate::store::{Principal, Store, repo, s};
 use crate::{Error, Result, digest, graph_projection, integer, native, string};
 use graphicle::graph::Graph;
+use graphicle_store::{passages::PassageIndex, query::ProjectSources};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -330,11 +331,7 @@ pub struct Snapshot {
 pub fn legacy_graph(db: &Connection, repository: &Value, _p: &Principal) -> Result<Value> {
     // Past the adapter's file limit (a project larger than earlier builds
     // allowed), file relationships come from the projected episode only.
-    let files: i64 = db.query_row(
-        "SELECT count(*) FROM repo_heads WHERE repository_id=?",
-        [s(repository, "id")],
-        |r| r.get(0),
-    )?;
+    let files = db.head_count(s(repository, "id"))?;
     if usize::try_from(files).unwrap_or(usize::MAX) > graphicle_memory::structure::GRAPH_FILE_LIMIT
     {
         return Ok(
@@ -345,13 +342,8 @@ pub fn legacy_graph(db: &Connection, repository: &Value, _p: &Principal) -> Resu
         );
     }
     let mut analyses = BTreeMap::new();
-    for mut row in rows(
-        db,
-        "SELECT p.path,p.data FROM repo_parses p JOIN repo_heads h ON h.repository_id=p.repository_id AND h.path=p.path AND h.sha256=p.sha256 WHERE p.repository_id=? ORDER BY p.path",
-        [s(repository, "id")],
-    )? {
-        decode(&mut row, "data")?;
-        analyses.insert(s(&row, "path").to_string(), row["data"].clone());
+    for (path, data) in db.head_analyses(s(repository, "id"))? {
+        analyses.insert(path, serde_json::from_str::<Value>(&data)?);
     }
     let mut graph = native("graph", json!({"analyses":analyses}))?;
     graph["graph_source"] = json!("legacy");
@@ -2384,42 +2376,46 @@ impl Store {
         let report = shortened.map(|(_, report)| report);
         // Retrieval runs on a read-only snapshot and records nothing about the
         // request, so a query never takes the write lock.
-        let mut packet = self.authorized_read(workspace, token, "read", |db, p| match scope {
-            crate::workspace::Scope::Project => {
-                if args.get("max_projects").is_some() {
-                    return Err(Error::bad("max_projects applies only with scope workspace"));
+        let mut packet = self.read_as(
+            &crate::store::read_scope(workspace, token, "read"),
+            |db, p| match scope {
+                crate::workspace::Scope::Project => {
+                    if args.get("max_projects").is_some() {
+                        return Err(Error::bad("max_projects applies only with scope workspace"));
+                    }
+                    let repository = repo(db, p, string(args, "repository_id", 100)?)?;
+                    // An identifier, or a question that only asks where named
+                    // identifiers are defined or used: their definitions and
+                    // references from the code graph (crate::identifier_route).
+                    let route = match crate::identifier_route::answer(db, p, &repository, args)? {
+                        crate::identifier_route::Routed::Answered(packet) => return Ok(packet),
+                        crate::identifier_route::Routed::Retrieval(route) => route,
+                    };
+                    let mut packet =
+                        project_packet(db, p, &repository, args, embedding, reranker)?.1;
+                    let mut route = route;
+                    // A question that asks more about the names it gives keeps
+                    // them: the identifier arm ranks their files.
+                    if route["reason"] == "asks_more" {
+                        route["names_fused"] = json!(packet["identifier_arm"]["status"] == "fused");
+                    }
+                    packet[crate::identifier_route::REPORT] = route;
+                    Ok(packet)
                 }
-                let repository = repo(db, p, string(args, "repository_id", 100)?)?;
-                // An identifier, or a question that only asks where named
-                // identifiers are defined or used: their definitions and
-                // references from the code graph (crate::identifier_route).
-                let route = match crate::identifier_route::answer(db, p, &repository, args)? {
-                    crate::identifier_route::Routed::Answered(packet) => return Ok(packet),
-                    crate::identifier_route::Routed::Retrieval(route) => route,
-                };
-                let mut packet = project_packet(db, p, &repository, args, embedding, reranker)?.1;
-                let mut route = route;
-                // A question that asks more about the names it gives keeps
-                // them: the identifier arm ranks their files.
-                if route["reason"] == "asks_more" {
-                    route["names_fused"] = json!(packet["identifier_arm"]["status"] == "fused");
+                // Every project of the workspace the principal may read, each
+                // read as this project is above; the identifier route answers
+                // one project's questions only.
+                crate::workspace::Scope::Workspace => {
+                    let (on, defaulted) = crate::identifier_route::switch(args)?;
+                    let mut packet = crate::workspace::context(db, p, args, embedding, reranker)?;
+                    let mut route =
+                        json!({"path":"retrieval","reason":"workspace","defaulted":defaulted});
+                    route[crate::identifier_route::FIELD] = json!(on);
+                    packet[crate::identifier_route::REPORT] = route;
+                    Ok(packet)
                 }
-                packet[crate::identifier_route::REPORT] = route;
-                Ok(packet)
-            }
-            // Every project of the workspace the principal may read, each
-            // read as this project is above; the identifier route answers
-            // one project's questions only.
-            crate::workspace::Scope::Workspace => {
-                let (on, defaulted) = crate::identifier_route::switch(args)?;
-                let mut packet = crate::workspace::context(db, p, args, embedding, reranker)?;
-                let mut route =
-                    json!({"path":"retrieval","reason":"workspace","defaulted":defaulted});
-                route[crate::identifier_route::FIELD] = json!(on);
-                packet[crate::identifier_route::REPORT] = route;
-                Ok(packet)
-            }
-        })?;
+            },
+        )?;
         if let Some(report) = report {
             packet["question_shortened"] = report;
         }
@@ -2490,16 +2486,9 @@ pub fn project_packet(
             .collect::<BTreeMap<_, _>>();
         let mut vectors = BTreeMap::new();
         let key = crate::model::key(profile);
-        for row in crate::store::rows(
-            db,
-            "SELECT identity,source_sha,vector FROM am_vectors WHERE repository_id=? AND model_key=? AND (memory_namespace IS NOT DISTINCT FROM ? OR identity NOT LIKE 'memory:%')",
-            crate::params![s(repository, "id"), key, p.memory_scope().bind()],
-        )? {
-            if valid.get(s(&row, "identity")) == Some(&s(&row, "source_sha")) {
-                vectors.insert(
-                    s(&row, "identity").to_string(),
-                    serde_json::from_str::<Vec<f64>>(s(&row, "vector"))?,
-                );
+        for stored in db.passage_vectors(s(repository, "id"), &key, p.memory_scope().bind())? {
+            if valid.get(stored.identity.as_str()) == Some(&stored.source_sha.as_str()) {
+                vectors.insert(stored.identity, stored.vector);
             }
         }
         dense_report = json!({"status":if vectors.is_empty(){"index_unavailable"}else{"ready"},"model_key":key,"vectors":vectors.len(),"authorized_candidates":candidates.len()});
@@ -2646,9 +2635,9 @@ pub fn project_packet(
 
 impl Store {
     pub fn project_status(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized_read(workspace,token,"read",|db,p| {
+        self.read_as(&crate::store::read_scope(workspace, token, "read"), |db,p| {
             let repository=repo(db,p,string(args,"repository_id",100)?)?;let snap=snapshot(db,&repository,p)?;
-            let observed:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM am_connectors WHERE repository_id=? AND state='active' AND json_type(config,'$.observe')='object')",[s(&repository,"id")],|r|r.get(0))?;
+            let observed=db.observes(s(&repository,"id"))?;
             let mut status = json!({"repository":repository,"files":snap.documents.iter().filter(|d|d["source_kind"]=="repository_file").count(),
                 "evidence_sources":snap.documents.len(),"memories":snap.memories.len(),"stale_memories":snap.memories.iter().filter(|m|m["stale"]==true).count(),
                 "draft_memories":snap.memories.iter().filter(|m|m["state"]=="draft").count(),"source_state":snap.state,"native_runtime":{"enabled":true,"language":"rust","service_version":env!("CARGO_PKG_VERSION"),"core_version":graphicle_memory::VERSION},
@@ -2669,7 +2658,7 @@ impl Store {
         })
     }
     pub fn read_project_source(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized_read(workspace, token, "read", |db, p| {
+        self.read_as(&crate::store::read_scope(workspace, token, "read"), |db, p| {
             let repository = repo(db, p, string(args, "repository_id", 100)?)?;
             let docs = memory::documents(db, &repository, p)?;
             let identifier = args["source_id"]
@@ -2679,13 +2668,13 @@ impl Store {
                 .ok_or_else(|| Error::bad("Select a source ID or file path"))?;
             if let Some(snapshot)=args["snapshot"].as_str().filter(|v|*v!=s(&repository,"snapshot")) {
                 let path=identifier.strip_prefix("file:").ok_or_else(||Error::bad("Repository snapshots only apply to repository files"))?;
-                let saved=one(db,"SELECT manifest,created_at FROM repo_snapshots WHERE repository_id=? AND sha256=?",params![s(&repository,"id"),snapshot])?.ok_or_else(||Error::bad("Snapshot unavailable"))?;
-                let manifest:Value=serde_json::from_str(s(&saved,"manifest"))?;
+                let saved=db.saved_snapshot(s(&repository,"id"),snapshot)?.ok_or_else(||Error::bad("Snapshot unavailable"))?;
+                let manifest:Value=serde_json::from_str(&saved.manifest)?;
                 let sha=manifest[path]["sha256"].as_str().ok_or_else(||Error::bad("File was absent from this snapshot"))?;
-                let original=one(db,"SELECT content FROM repo_objects WHERE repository_id=? AND sha256=?",params![s(&repository,"id"),sha])?.ok_or_else(||Error::bad("Historical source was removed"))?;
+                let original=db.object_texts(s(&repository,"id"),&[sha])?.remove(sha).ok_or_else(||Error::bad("Historical source was removed"))?;
                 if args["sha256"].as_str().is_some_and(|expected|expected!=sha) {return Err(Error::conflict("Hash does not match the requested snapshot"));}
-                if graphicle_memory::text::sha256(s(&original,"content").as_bytes())!=sha {return Err(Error::bad("Historical source integrity check failed"));}
-                let doc=json!({"id":identifier,"path":path,"title":path,"sha256":sha,"version":sha,"snapshot":snapshot,"source_kind":"repository_file","content":original["content"],"recorded_at":null,"observed_at":saved["created_at"],"authority":"historical_original_source"});
+                if graphicle_memory::text::sha256(original.as_bytes())!=sha {return Err(Error::bad("Historical source integrity check failed"));}
+                let doc=json!({"id":identifier,"path":path,"title":path,"sha256":sha,"version":sha,"snapshot":snapshot,"source_kind":"repository_file","content":original,"recorded_at":null,"observed_at":saved.created_at,"authority":"historical_original_source"});
                 return memory::read_source(&doc,args);
             }
             let source = docs

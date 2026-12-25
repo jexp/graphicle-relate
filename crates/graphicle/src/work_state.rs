@@ -383,7 +383,7 @@ impl Store {
         let list = list_name(args)?.ok_or_else(|| Error::bad("list must name a list"))?;
         let (fields, applied) = write_fields(args)?;
         let encoded = serde_json::to_string(&fields)?;
-        self.authorized(workspace, token, "propose", |db, p| {
+        self.write_as(&crate::store::read_scope(workspace, token, "propose"), |db, p| {
             let repository = repo(db, p, crate::string(args, "repository_id", 100)?)?;
             let repository = s(&repository, "id");
             let held: i64 = db.query_row(
@@ -432,7 +432,7 @@ impl Store {
                 .as_bool()
                 .ok_or_else(|| Error::bad("include_closed must be a boolean"))?,
         };
-        self.authorized_read(workspace, token, "read", |db, p| {
+        self.read_as(&crate::store::read_scope(workspace, token, "read"), |db, p| {
             let repository = repo(db, p, crate::string(args, "repository_id", 100)?)?;
             let now_ms = chrono::Utc::now().timestamp_millis();
             let lines = render(

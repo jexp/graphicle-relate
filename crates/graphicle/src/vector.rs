@@ -1,12 +1,12 @@
 //! Optional Qdrant index. Only identities and vectors are projected; original text stays canonical.
-use crate::db::params;
 use crate::{
     Error, Result,
     jobs::{self, Job, Worker},
     model, query,
-    store::{Store, decode, one, repo, rows, s},
+    store::{Store, repo, s},
     string,
 };
+use graphicle_store::caches::VectorIndex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 fn point(identity: &str) -> String {
@@ -21,7 +21,7 @@ fn point(identity: &str) -> String {
     )
 }
 pub fn configure(store: &Store, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-    store.authorized(workspace, token, "admin", |db, p| {
+    store.authorized_read(workspace, token, "admin", |db, p| {
         repo(db, p, string(args, "repository_id", 100)?)?;
         Ok(())
     })?;
@@ -39,7 +39,7 @@ pub fn configure(store: &Store, workspace: &str, token: &str, args: &Value) -> R
         return Err(Error::bad("Use an alphanumeric collection name"));
     }
     let config = json!({"endpoint":endpoint,"collection":collection,"credential_ref":reference});
-    store.authorized(workspace,token,"admin",|db,p|{let repository=repo(db,p,string(args,"repository_id",100)?)?;if let Ok(old)=self::config(db,s(&repository,"id"))&& old!=config{crate::projection::enqueue_config(db,workspace,s(&repository,"id"),"qdrant",&old,"backend_reconfigured")?;}db.execute("INSERT INTO am_backends VALUES(?,?,?) ON CONFLICT(repository_id,kind) DO UPDATE SET config=excluded.config",params![s(&repository,"id"),"qdrant",config.to_string()])?;Ok(json!({"configured":true,"stored_remotely":"vectors and opaque source identities; no original text"}))})
+    store.write_as(&crate::store::read_scope(workspace, token, "admin"),|db,p|{let repository=repo(db,p,string(args,"repository_id",100)?)?;if let Ok(old)=self::config(db,s(&repository,"id"))&& old!=config{crate::projection::enqueue_config(db,workspace,s(&repository,"id"),"qdrant",&old,"backend_reconfigured")?;}db.set_backend_config(s(&repository,"id"),"qdrant",&config.to_string())?;Ok(json!({"configured":true,"stored_remotely":"vectors and opaque source identities; no original text"}))})
 }
 async fn request(
     store: &Store,
@@ -75,14 +75,10 @@ async fn request(
     model::bounded_json(response).await
 }
 fn config(db: &crate::db::Connection, repository: &str) -> Result<Value> {
-    let mut row = one(
-        db,
-        "SELECT config FROM am_backends WHERE repository_id=? AND kind='qdrant'",
-        [repository],
-    )?
-    .ok_or_else(|| Error::bad("Configure a Qdrant collection first"))?;
-    decode(&mut row, "config")?;
-    Ok(row["config"].clone())
+    let raw = db
+        .backend_config(repository, "qdrant")?
+        .ok_or_else(|| Error::bad("Configure a Qdrant collection first"))?;
+    Ok(serde_json::from_str(&raw)?)
 }
 fn validate_collection(collection: &Value, size: u64) -> Result<()> {
     let vectors = &collection["result"]["config"]["params"]["vectors"];
@@ -146,49 +142,16 @@ pub async fn publish(
     args: &Value,
 ) -> Result<Value> {
     let (config, snapshot, vectors, revision) =
-        store.authorized(workspace, token, "admin", |db, p| {
+        store.authorized_read(workspace, token, "admin", |db, p| {
             let r = repo(db, p, string(args, "repository_id", 100)?)?;
             let snapshot = query::snapshot(db, &r, p)?;
             let (candidates, _) = query::candidates(&snapshot)?;
             let valid = candidates
                 .iter()
-                .map(|c| (s(c, "identity"), s(c, "source_sha")))
-                .collect::<BTreeMap<_, _>>();
-            let mut vectors = rows(
-                db,
-                "SELECT * FROM am_vectors WHERE repository_id=? AND model_key=? ORDER BY identity",
-                params![s(&r, "id"), string(args, "model_key", 64)?],
-            )?;
-            let reviewed_private: std::collections::BTreeSet<(String, String)> = rows(
-                db,
-                "SELECT id, memory_namespace FROM repo_memories WHERE repository_id=? AND state='reviewed' AND memory_namespace IS NOT NULL",
-                [s(&r, "id")],
-            )?
-            .into_iter()
-            .filter_map(|row| {
-                Some((
-                    s(&row, "id").to_string(),
-                    row["memory_namespace"].as_str()?.to_string(),
-                ))
-            })
-            .collect();
-            // The owner publishes for every scope: what its own view holds
-            // current, and each namespace's reviewed memory passages, which
-            // only that namespace's readers accept, and only while current for
-            // them ([`ranking`]). Draft or retired private memory vectors are
-            // never uploaded to the external backend.
-            vectors.retain(|v| {
-                valid.get(s(v, "identity")) == Some(&s(v, "source_sha"))
-                    || s(v, "identity")
-                        .strip_prefix("memory:")
-                        .zip(v["memory_namespace"].as_str())
-                        .is_some_and(|(id, ns)| {
-                            reviewed_private.contains(&(id.to_string(), ns.to_string()))
-                        })
-            });
-            for v in &mut vectors {
-                decode(v, "vector")?;
-            }
+                .map(|c| (s(c, "identity").to_owned(), s(c, "source_sha").to_owned()))
+                .collect::<Vec<_>>();
+            let vectors =
+                db.publishable_vectors(s(&r, "id"), string(args, "model_key", 64)?, &valid)?;
             let cfg = config(db, s(&r, "id"))?;
             crate::projection::ready(db, s(&r, "id"), "qdrant", &cfg)?;
             let revision = crate::projection::marker(db, s(&r, "id"), "qdrant", &cfg)?;
@@ -199,8 +162,8 @@ pub async fn publish(
             "Embed this source snapshot before publishing its vector index",
         ));
     }
-    let size = vectors[0]["dimensions"].as_u64().unwrap_or(0);
-    if size == 0 || vectors.iter().any(|v| v["dimensions"] != size) {
+    let size = vectors[0].dimensions;
+    if size == 0 || vectors.iter().any(|v| v.dimensions != size) {
         return Err(Error::bad("Vector dimensions do not match"));
     }
     let scope = s(&snapshot.repository, "id");
@@ -234,14 +197,14 @@ pub async fn publish(
     let generation = crate::id();
     let model_key = string(args, "model_key", 64)?;
     for batch in vectors.chunks(64) {
-        store.authorized(workspace, token, "admin", |db, p| {
+        store.authorized_read(workspace, token, "admin", |db, p| {
             let r = repo(db, p, scope)?;
             if query::snapshot(db, &r, p)?.state != snapshot.state || crate::projection::marker(db, scope, "qdrant", &config)? != revision {
                 return Err(Error::conflict("Sources changed during vector publication"));
             }
             Ok(())
         })?;
-        let points=batch.iter().map(|v|json!({"id":point(&format!("{scope}:{model_key}:{}",s(v,"identity"))),"vector":v["vector"],"payload":{"scope":scope,"identity":v["identity"],"source_sha":v["source_sha"],"model_key":model_key,"generation":generation,"partition":partition(s(v,"identity"),v["memory_namespace"].as_str())}})).collect::<Vec<_>>();
+        let points=batch.iter().map(|v|json!({"id":point(&format!("{scope}:{model_key}:{}",v.identity)),"vector":v.vector,"payload":{"scope":scope,"identity":v.identity,"source_sha":v.source_sha,"model_key":model_key,"generation":generation,"partition":partition(&v.identity,v.memory_namespace.as_deref())}})).collect::<Vec<_>>();
         touched=true;
         request(
             store,
@@ -254,7 +217,7 @@ pub async fn publish(
         )
         .await?;
     }
-    let current = store.authorized(workspace, token, "admin", |db, p| {
+    let current = store.authorized_read(workspace, token, "admin", |db, p| {
         let r = repo(db, p, scope)?;
         Ok(query::snapshot(db, &r, p)?.state == snapshot.state && crate::projection::marker(db, scope, "qdrant", &config)? == revision)
     })?;
@@ -292,7 +255,7 @@ pub async fn ranking(
     if vector.is_empty() || vector.len() > 8192 || vector.iter().any(|n| !n.is_finite()) {
         return Err(Error::bad("Invalid search vector"));
     }
-    let (config, memory_scope) = jobs::guarded_read(&worker.store, job, |db, p, _| {
+    let (config, memory_scope) = jobs::read(&worker.store, job, |db, p, _| {
         Ok((config(db, &job.repository)?, p.memory_scope().clone()))
     })?;
     let readable = readable(memory_scope.bind());
@@ -317,7 +280,7 @@ pub async fn ranking(
             "Qdrant collection is unavailable; publish the index first",
         ));
     }
-    jobs::guarded_read(&worker.store, job, |_, _, _| Ok(()))?;
+    jobs::read(&worker.store, job, |_, _, _| Ok(()))?;
     let ranked = result["result"]["points"]
         .as_array()
         .ok_or_else(|| Error::bad("Vector backend returned an invalid result"))?

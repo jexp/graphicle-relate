@@ -36,9 +36,10 @@ use crate::{
     Error, Result, doc_links, graph_projection,
     graph_projection::CrossDirection,
     integer, memory,
-    store::{Principal, Store, one, repo, rows, s},
+    store::{Principal, Store, repo, s},
     symbols,
 };
+use graphicle_store::{cross_repo::CrossRepoStore, symbols::SymbolIndex};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -64,9 +65,10 @@ impl Store {
         let include_scratch = args["include_scratch"] == true;
         let offset = integer(args, "offset", 0, 100000)?;
         let limit = integer(args, "limit", PAGE, MAX_PAGE)?.max(1);
-        self.authorized_read(workspace, token, "read", |db, p| {
-            map(db, p, include_scratch, offset, limit)
-        })
+        self.read_as(
+            &crate::store::read_scope(workspace, token, "read"),
+            |db, p| map(db, p, include_scratch, offset, limit),
+        )
     }
 }
 
@@ -87,12 +89,8 @@ fn map(
     let scratch = graph_projection::pr_scratch_projects(db, &p.workspace)?;
     // The map's projects, each authorized as a direct read of it is.
     let mut listed: Vec<Value> = Vec::new();
-    for row in rows(
-        db,
-        "SELECT id FROM repo_projects WHERE workspace_id=? ORDER BY created_at,id",
-        [&p.workspace],
-    )? {
-        let id = s(&row, "id");
+    for project in db.workspace_projects(&graph_projection::scope(&p.workspace, ""))? {
+        let id = project.id.as_str();
         if (scratch.contains(id) && !include_scratch)
             || !graph_projection::repo_readable(db, p, id)?
         {
@@ -200,13 +198,7 @@ fn counts(db: &Connection, p: &Principal, repository: &Value) -> Result<Value> {
         .iter()
         .map(|m| m["symbol_links"]["links"].as_u64().unwrap_or(0))
         .sum();
-    let symbols = one(
-        db,
-        "SELECT COUNT(*) AS n FROM gf_symbol_heads WHERE repository_id=?",
-        [id],
-    )?
-    .and_then(|row| row["n"].as_u64())
-    .unwrap_or(0);
+    let symbols = db.symbol_names(id)?.len();
     let mentions = doc_links::linked_mentions(db, p, id, &documents)?;
     Ok(
         json!({"files":files,"documents":documents.len() - files,"symbols":symbols,

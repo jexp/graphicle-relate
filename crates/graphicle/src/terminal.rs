@@ -3697,9 +3697,10 @@ pub fn origin_note(
         return None;
     }
     let folder = store
-        .authorized_read(&session.workspace, &session.capability, "read", |db, _| {
-            crate::folders::current_folder(db, &resolved.id)
-        })
+        .read_as(
+            &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+            |db, _| crate::folders::current_folder(db, &resolved.id),
+        )
         .ok()
         .flatten();
     let place = folder
@@ -4034,11 +4035,10 @@ pub fn overview(
 ) -> Result<Overview> {
     let folder = match &resolved.folder {
         Some(folder) => Some(folder.clone()),
-        None => {
-            store.authorized_read(&session.workspace, &session.capability, "read", |db, _| {
-                crate::folders::current_folder(db, &resolved.id)
-            })?
-        }
+        None => store.read_as(
+            &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+            |db, _| crate::folders::current_folder(db, &resolved.id),
+        )?,
     };
     let graph = local::graph_report(store, session, &resolved.id)?;
     let home = home_dir().unwrap_or_default();
@@ -4613,9 +4613,10 @@ fn apply_fixes(options: &Doctor<'_>) -> Vec<Value> {
     if let Some(resolved) = &resolved {
         let folder = resolved.folder.clone().or_else(|| {
             store
-                .authorized_read(&session.workspace, &session.capability, "read", |db, _| {
-                    crate::folders::current_folder(db, &resolved.id)
-                })
+                .read_as(
+                    &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+                    |db, _| crate::folders::current_folder(db, &resolved.id),
+                )
                 .ok()
                 .flatten()
         });
@@ -4641,9 +4642,10 @@ fn apply_fixes(options: &Doctor<'_>) -> Vec<Value> {
         .and_then(|r| {
             r.folder.clone().or_else(|| {
                 store
-                    .authorized_read(&session.workspace, &session.capability, "read", |db, _| {
-                        crate::folders::current_folder(db, &r.id)
-                    })
+                    .read_as(
+                        &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+                        |db, _| crate::folders::current_folder(db, &r.id),
+                    )
                     .ok()
                     .flatten()
             })
@@ -4991,10 +4993,12 @@ fn checks(options: &Doctor<'_>) -> Vec<Check> {
                     );
                     let folder = resolved.folder.clone().or_else(|| {
                         store
-                            .authorized_read(
-                                &session.workspace,
-                                &session.capability,
-                                "read",
+                            .read_as(
+                                &crate::store::read_scope(
+                                    &session.workspace,
+                                    &session.capability,
+                                    "read",
+                                ),
                                 |db, _| crate::folders::current_folder(db, &resolved.id),
                             )
                             .ok()
@@ -5037,10 +5041,8 @@ fn checks(options: &Doctor<'_>) -> Vec<Check> {
                     });
                     // How fast questions are: the passage index and the saved
                     // code graph (crate::indexed_query::readiness).
-                    if let Ok(check) = store.authorized_read(
-                        &session.workspace,
-                        &session.capability,
-                        "read",
+                    if let Ok(check) = store.read_as(
+                        &crate::store::read_scope(&session.workspace, &session.capability, "read"),
                         |db, p| crate::indexed_query::readiness(db, &resolved.id, p.memory_scope()),
                     ) {
                         let state = match check["state"].as_str() {

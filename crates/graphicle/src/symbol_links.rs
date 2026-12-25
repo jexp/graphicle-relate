@@ -26,14 +26,15 @@
 //! help answers has not been measured; `true` follows them; `false` reads
 //! none. A store whose memories carry no code links reads nothing here, so
 //! its packets keep their evidence. A query only reads.
-use crate::db::{Connection, params};
+use crate::db::Connection;
 use crate::{
     Error, Result,
     query::Snapshot,
-    store::{Principal, rows, s},
+    store::{Principal, s},
     symbols::{self, Live},
 };
 use graphicle_memory::graph::span;
+use graphicle_store::symbols::SymbolIndex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -102,15 +103,10 @@ fn links_of<'m>(
     if out.is_empty() {
         return Ok(out);
     }
-    let ids: BTreeSet<&String> = out.keys().collect();
-    for row in rows(
-        db,
-        "SELECT memory_id,symbols FROM gf_symbol_pins WHERE repository_id=?1 AND state='pinned' \
-         AND memory_id IN (SELECT value FROM json_each(?2)) ORDER BY memory_id,relpath,byte_start",
-        params![repository, json!(ids).to_string()],
-    )? {
-        let pinned: Vec<Value> = serde_json::from_str(s(&row, "symbols")).unwrap_or_default();
-        if let Some(links) = out.get_mut(s(&row, "memory_id")) {
+    let memories: BTreeSet<String> = out.keys().cloned().collect();
+    for (memory, symbols) in db.pinned_links(repository, &memories)? {
+        let pinned: Vec<Value> = serde_json::from_str(&symbols).unwrap_or_default();
+        if let Some(links) = out.get_mut(&memory) {
             links.extend(resolved(&pinned).cloned());
         }
     }
@@ -369,21 +365,7 @@ fn named_memories(
     project: &str,
     ids: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {
-    Ok(rows(
-        db,
-        "SELECT m.id AS id FROM repo_memories m, json_each(m.data,'$.symbols') j \
-         WHERE m.repository_id=?1 AND m.memory_namespace IS NOT DISTINCT FROM ?3 AND m.state='reviewed' \
-         AND json_extract(j.value,'$.stable_id') IN (SELECT value FROM json_each(?2)) \
-         UNION SELECT g.memory_id AS id FROM gf_symbol_pins g \
-         JOIN repo_memories m ON m.id=g.memory_id AND m.repository_id=g.repository_id, json_each(g.symbols) j \
-         WHERE g.repository_id=?1 AND g.state='pinned' \
-         AND m.memory_namespace IS NOT DISTINCT FROM ?3 AND m.state='reviewed' \
-         AND json_extract(j.value,'$.stable_id') IN (SELECT value FROM json_each(?2))",
-        params![project, json!(ids).to_string(), p.memory_scope().bind()],
-    )?
-    .iter()
-    .map(|row| s(row, "id").to_string())
-    .collect())
+    Ok(db.memories_naming(project, p.memory_scope().bind(), ids)?)
 }
 
 /// Back-links: each node fact (a graph tool's citation) with a
@@ -429,6 +411,8 @@ pub fn attach(
             .collect()
     };
     let links = links_of(db, project, memories.iter())?;
+    let stables: Vec<String> = ids.iter().cloned().collect();
+    let documents_by_stable = naming.documents_for(project, &stables, BACK_LINK_LIMIT)?;
     for node in nodes.iter_mut() {
         let Some(stable) = node["stable_id"].as_str().map(str::to_string) else {
             continue;
@@ -445,7 +429,10 @@ pub fn attach(
             })
             .take(BACK_LINK_LIMIT)
             .collect();
-        let documents = naming.documents(project, &stable, BACK_LINK_LIMIT)?;
+        let documents = documents_by_stable
+            .get(&stable)
+            .cloned()
+            .unwrap_or_default();
         node["linked"] = json!({"memories":listed,"documents":documents});
     }
     Ok(())
@@ -475,6 +462,7 @@ pub fn confine(reply: &mut Value, own: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::params;
 
     #[test]
     fn the_switch_counts_when_left_out_follows_when_true_and_reads_none_when_false() {
@@ -586,19 +574,22 @@ mod tests {
         .unwrap();
         let ids: BTreeSet<String> = ["sym-1".to_string()].into_iter().collect();
         let a_found = store
-            .authorized_read(&workspace, &a, "read", |db, p| {
-                named_memories(db, p, &repo, &ids)
-            })
+            .read_as(
+                &crate::store::read_scope(&workspace, &a, "read"),
+                |db, p| named_memories(db, p, &repo, &ids),
+            )
             .unwrap();
         let b_found = store
-            .authorized_read(&workspace, &b, "read", |db, p| {
-                named_memories(db, p, &repo, &ids)
-            })
+            .read_as(
+                &crate::store::read_scope(&workspace, &b, "read"),
+                |db, p| named_memories(db, p, &repo, &ids),
+            )
             .unwrap();
         let shared_found = store
-            .authorized_read(&workspace, &owner, "read", |db, p| {
-                named_memories(db, p, &repo, &ids)
-            })
+            .read_as(
+                &crate::store::read_scope(&workspace, &owner, "read"),
+                |db, p| named_memories(db, p, &repo, &ids),
+            )
             .unwrap();
         assert!(a_found.contains("m-a"), "{a_found:?}");
         assert!(

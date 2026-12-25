@@ -28,9 +28,10 @@
 //! catalogue, as when every passage is chunked and scored, so a question
 //! within the old per-question bounds ranks exactly as before; past them it
 //! reads every passage instead of the ones its words selected.
-use crate::db::{Connection, OptionalExtension, params};
+use crate::db::Connection;
 use crate::{Error, Result, now};
 use graphicle_memory::{cache, ingest, retrieval, stem::Stemmer};
+use graphicle_store::passages::{NewFile, NewSegment, PassageIndex, Segment};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -62,23 +63,7 @@ pub const IDENT: &str = "\u{2}";
 
 /// Creates the index tables. Called when a store opens.
 pub(crate) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS am_passage_segments (
-            repository_id TEXT NOT NULL REFERENCES repo_projects(id) ON DELETE CASCADE,
-            segment INTEGER NOT NULL, format INTEGER NOT NULL,
-            files INTEGER NOT NULL, passages INTEGER NOT NULL, created_at TEXT NOT NULL,
-            PRIMARY KEY(repository_id,segment));
-         CREATE TABLE IF NOT EXISTS am_passage_files (
-            repository_id TEXT NOT NULL REFERENCES repo_projects(id) ON DELETE CASCADE,
-            path TEXT NOT NULL, sha256 TEXT NOT NULL,
-            segment INTEGER NOT NULL, ordinal INTEGER NOT NULL, spans BLOB NOT NULL,
-            PRIMARY KEY(repository_id,path));
-         CREATE TABLE IF NOT EXISTS am_passage_terms (
-            repository_id TEXT NOT NULL REFERENCES repo_projects(id) ON DELETE CASCADE,
-            segment INTEGER NOT NULL, term TEXT NOT NULL,
-            postings BLOB NOT NULL, PRIMARY KEY(repository_id,segment,term)) WITHOUT ROWID;",
-    )?;
-    Ok(())
+    Ok(db.create_passage_tables()?)
 }
 
 /// The tables that hold a project's passage index (verified deletion).
@@ -359,41 +344,12 @@ impl Updated {
     }
 }
 
-/// One segment of a project's index: (segment, format, files, passages).
-type Segment = (i64, i64, i64, i64);
-
-/// The segments of a project's index.
-fn segments(db: &Connection, repository: &str) -> Result<Vec<Segment>> {
-    let mut statement = db.prepare_cached(
-        "SELECT segment,format,files,passages FROM am_passage_segments WHERE repository_id=? ORDER BY segment",
-    )?;
-    let found = statement
-        .query_map([repository], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<crate::db::Result<Vec<_>>>()?;
-    Ok(found)
-}
-
-/// Whether the database has `table`.
-fn has_table(db: &Connection, table: &str) -> Result<bool> {
-    crate::store::table_exists(db, table)
-}
-
 /// Remove a project's whole index: the rows of each index table the
 /// database has. A backup taken before the index existed, which offboarding
 /// scrubs as it is, has none of them (where they exist, the project's rows
 /// also go with it by foreign key).
 pub fn clear(db: &Connection, repository: &str) -> Result<()> {
-    for table in TABLES {
-        if has_table(db, table)? {
-            db.execute(
-                &format!("DELETE FROM {table} WHERE repository_id=?"),
-                [repository],
-            )?;
-        }
-    }
-    Ok(())
+    Ok(db.clear_passages(repository)?)
 }
 
 /// Bring a project's index up to date with its current files: drop the
@@ -409,24 +365,14 @@ pub fn update(store: &crate::store::Store, repository: &str, full: bool) -> Resu
     // What the index holds against the current files.
     let (heads, indexed, existing) = store.read(|db| {
         let heads = crate::store::heads(db, repository)?;
-        let mut indexed: HashMap<String, (String, i64)> = HashMap::new();
-        let mut statement = db.prepare_cached(
-            "SELECT path,sha256,segment FROM am_passage_files WHERE repository_id=?",
-        )?;
-        let found = statement.query_map([repository], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })?;
-        for row in found {
-            let (path, sha, segment) = row?;
-            indexed.insert(path, (sha, segment));
-        }
-        Ok((heads, indexed, segments(db, repository)?))
+        let indexed: HashMap<String, (String, i64)> = db
+            .indexed_files(repository)?
+            .into_iter()
+            .map(|file| (file.path, (file.sha, file.segment)))
+            .collect();
+        Ok((heads, indexed, db.passage_segments(repository)?))
     })?;
-    let stale_format = existing.iter().any(|(_, format, ..)| *format != FORMAT);
+    let stale_format = existing.iter().any(|s| s.format != FORMAT);
     if !full && (existing.is_empty() || stale_format) && !heads.is_empty() {
         updated.deferred = true;
         return Ok(updated);
@@ -446,14 +392,7 @@ pub fn update(store: &crate::store::Store, repository: &str, full: bool) -> Resu
     if rebuild {
         store.transaction(|db| clear(db, repository))?;
     } else if !dropped.is_empty() {
-        store.transaction(|db| {
-            let mut delete =
-                db.prepare_cached("DELETE FROM am_passage_files WHERE repository_id=? AND path=?")?;
-            for path in &dropped {
-                delete.execute(params![repository, path])?;
-            }
-            Ok(())
-        })?;
+        store.transaction(|db| Ok(db.drop_passage_files(repository, &dropped)?))?;
     }
     for batch in needed.chunks(SEGMENT_FILES) {
         let analysed = analyse_batch(store, repository, batch)?;
@@ -467,24 +406,18 @@ pub fn update(store: &crate::store::Store, repository: &str, full: bool) -> Resu
     // more than MAX_DEAD of the whole index's passages (a sync only: a
     // refresh before an answer merges only past MAX_SEGMENTS_ANSWERING).
     let (empty, merge) = store.read(|db| {
-        let segments = segments(db, repository)?;
+        let segments = db.passage_segments(repository)?;
         let mut live: HashMap<i64, i64> = HashMap::new();
-        let mut statement =
-            db.prepare_cached("SELECT segment,spans FROM am_passage_files WHERE repository_id=?")?;
-        let found = statement.query_map([repository], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })?;
-        for row in found {
-            let (segment, spans) = row?;
+        for file in db.passage_files(repository)? {
             let mut position = 0;
-            let count = get(&spans, &mut position).unwrap_or(0) as i64;
-            *live.entry(segment).or_default() += count;
+            let count = get(&file.spans, &mut position).unwrap_or(0) as i64;
+            *live.entry(file.segment).or_default() += count;
         }
         let (empty, kept): (Vec<&Segment>, Vec<&Segment>) = segments
             .iter()
-            .partition(|(segment, ..)| !live.contains_key(segment));
-        let empty: Vec<i64> = empty.into_iter().map(|(segment, ..)| *segment).collect();
-        let all: i64 = kept.iter().map(|(.., passages)| *passages).sum();
+            .partition(|s| !live.contains_key(&s.segment));
+        let empty: Vec<i64> = empty.into_iter().map(|s| s.segment).collect();
+        let all: i64 = kept.iter().map(|s| s.passages).sum();
         let alive: i64 = live.values().sum();
         let dead = if all > 0 {
             1.0 - alive as f64 / all as f64
@@ -502,17 +435,7 @@ pub fn update(store: &crate::store::Store, repository: &str, full: bool) -> Resu
         merge_segments(store, repository)?;
         updated.merged = true;
     } else if !empty.is_empty() {
-        store.transaction(|db| {
-            for segment in &empty {
-                for table in ["am_passage_terms", "am_passage_segments"] {
-                    db.execute(
-                        &format!("DELETE FROM {table} WHERE repository_id=? AND segment=?"),
-                        params![repository, segment],
-                    )?;
-                }
-            }
-            Ok(())
-        })?;
+        store.transaction(|db| Ok(db.drop_passage_segments(repository, &empty)?))?;
         updated.emptied = empty.len();
     }
     updated.seconds = started.elapsed().as_secs_f64();
@@ -530,17 +453,15 @@ fn analyse_batch(
     // Read and count in groups, so a large project's text is never all held.
     for group in files.chunks(2_000) {
         let contents = store.read(|db| {
-            let mut load = db.prepare_cached(
-                "SELECT content FROM repo_objects WHERE repository_id=? AND sha256=?",
-            )?;
-            let mut contents = Vec::with_capacity(group.len());
-            for (path, sha) in group {
-                let content: Option<String> = load
-                    .query_row(params![repository, sha], |r| r.get(0))
-                    .optional()?;
-                contents.push((path.as_str(), sha.as_str(), content.unwrap_or_default()));
-            }
-            Ok(contents)
+            let shas: Vec<&str> = group.iter().map(|(_, sha)| sha.as_str()).collect();
+            let texts = db.object_texts(repository, &shas)?;
+            Ok(group
+                .iter()
+                .map(|(path, sha)| {
+                    let content = texts.get(sha).cloned().unwrap_or_default();
+                    (path.as_str(), sha.as_str(), content)
+                })
+                .collect::<Vec<_>>())
         })?;
         let done = cache::par_map(
             &contents,
@@ -573,39 +494,28 @@ fn write_segment(
     let mut postings: Vec<(&str, Postings)> = postings.into_iter().collect();
     postings.sort_unstable_by(|a, b| a.0.cmp(b.0));
     let passages: usize = analysed.iter().map(|a| a.passages.len()).sum();
+    let files: Vec<NewFile> = analysed
+        .iter()
+        .map(|one| NewFile {
+            path: one.path.clone(),
+            sha: one.sha.clone(),
+            spans: encode_passages(&one.passages),
+        })
+        .collect();
+    let terms: Vec<(&str, &[u8])> = postings
+        .iter()
+        .map(|(word, list)| (*word, list.bytes.as_slice()))
+        .collect();
+    let created_at = now();
+    let segment = NewSegment {
+        files: &files,
+        terms: &terms,
+        passages: passages as i64,
+        created_at: &created_at,
+        format: FORMAT,
+    };
     store.transaction(|db| {
-        let segment: i64 = db.query_row(
-            "SELECT coalesce(max(segment),0)+1 FROM am_passage_segments WHERE repository_id=?",
-            [repository],
-            |r| r.get(0),
-        )?;
-        db.execute(
-            "INSERT INTO am_passage_segments(repository_id,segment,format,files,passages,created_at) VALUES(?,?,?,?,?,?)",
-            params![repository, segment, FORMAT, analysed.len() as i64, passages as i64, now()],
-        )?;
-        let mut file = db.prepare_cached(
-            "INSERT INTO am_passage_files(repository_id,path,sha256,segment,ordinal,spans) VALUES(?,?,?,?,?,?) ON CONFLICT(repository_id,path) DO UPDATE SET sha256=excluded.sha256,segment=excluded.segment,ordinal=excluded.ordinal,spans=excluded.spans",
-        )?;
-        for (ordinal, one) in analysed.iter().enumerate() {
-            file.execute(params![
-                repository,
-                one.path,
-                one.sha,
-                segment,
-                ordinal as i64,
-                encode_passages(&one.passages)
-            ])?;
-        }
-        // In multi-row statements: a segment has a row per distinct term.
-        let mut term = db.batch(
-            "INSERT INTO am_passage_terms(repository_id,segment,term,postings) VALUES",
-            4,
-            "",
-        );
-        for (word, list) in &postings {
-            term.push(params![repository, segment, *word, list.bytes])?;
-        }
-        term.flush()?;
+        db.add_passage_segment(repository, &segment)?;
         Ok(())
     })
 }
@@ -619,30 +529,18 @@ fn merge_segments(store: &crate::store::Store, repository: &str) -> Result<()> {
 /// [`merge_segments`] in the caller's transaction, when the project has an
 /// index (`storage.prune`, so the terms of files that went away go too).
 pub(crate) fn merge_on(db: &Connection, repository: &str) -> Result<()> {
-    if !TABLES
-        .iter()
-        .all(|table| has_table(db, table).unwrap_or(false))
-        || segments(db, repository)?.is_empty()
-    {
+    if !db.has_passage_tables()? || db.passage_segments(repository)?.is_empty() {
         return Ok(());
     }
     let (files, terms) = {
-        let mut files: Vec<FileRow> = rows_files(db, repository)?;
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut statement = db.prepare_cached(
-            "SELECT segment,term,postings FROM am_passage_terms WHERE repository_id=?",
-        )?;
-        let found = statement.query_map([repository], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-            ))
-        })?;
+        let mut files = db.passage_files(repository)?;
+        files.sort_by(|a, b| a.path.cmp(&b.path));
         let mut terms: BTreeMap<String, Vec<(i64, Vec<u8>)>> = BTreeMap::new();
-        for row in found {
-            let (segment, term, postings) = row?;
-            terms.entry(term).or_default().push((segment, postings));
+        for row in db.passage_terms(repository)? {
+            terms
+                .entry(row.term)
+                .or_default()
+                .push((row.segment, row.postings));
         }
         (files, terms)
     };
@@ -650,7 +548,7 @@ pub(crate) fn merge_on(db: &Connection, repository: &str) -> Result<()> {
     let renumber: HashMap<(i64, u32), u32> = files
         .iter()
         .enumerate()
-        .map(|(new, (_, _, segment, ordinal, _))| ((*segment, *ordinal as u32), new as u32))
+        .map(|(new, file)| ((file.segment, file.ordinal as u32), new as u32))
         .collect();
     let mut merged: Vec<(String, Vec<u8>)> = Vec::with_capacity(terms.len());
     for (term, lists) in terms {
@@ -674,50 +572,35 @@ pub(crate) fn merge_on(db: &Connection, repository: &str) -> Result<()> {
     }
     let passages: i64 = files
         .iter()
-        .map(|(.., spans)| {
+        .map(|file| {
             let mut position = 0;
-            get(spans, &mut position).unwrap_or(0) as i64
+            get(&file.spans, &mut position).unwrap_or(0) as i64
         })
         .sum();
-    clear(db, repository)?;
-    db.execute(
-        "INSERT INTO am_passage_segments(repository_id,segment,format,files,passages,created_at) VALUES(?,1,?,?,?,?)",
-        params![repository, FORMAT, files.len() as i64, passages, now()],
+    let new_files: Vec<NewFile> = files
+        .into_iter()
+        .map(|file| NewFile {
+            path: file.path,
+            sha: file.sha,
+            spans: file.spans,
+        })
+        .collect();
+    let new_terms: Vec<(&str, &[u8])> = merged
+        .iter()
+        .map(|(word, blob)| (word.as_str(), blob.as_slice()))
+        .collect();
+    let created_at = now();
+    db.replace_passages(
+        repository,
+        &NewSegment {
+            files: &new_files,
+            terms: &new_terms,
+            passages,
+            created_at: &created_at,
+            format: FORMAT,
+        },
     )?;
-    let mut file = db.batch(
-        "INSERT INTO am_passage_files(repository_id,path,sha256,segment,ordinal,spans) VALUES",
-        6,
-        "",
-    );
-    for (ordinal, (path, sha, _, _, spans)) in files.iter().enumerate() {
-        file.push(params![repository, path, sha, 1i64, ordinal as i64, spans])?;
-    }
-    file.flush()?;
-    let mut term = db.batch(
-        "INSERT INTO am_passage_terms(repository_id,segment,term,postings) VALUES",
-        4,
-        "",
-    );
-    for (word, blob) in &merged {
-        term.push(params![repository, 1i64, word, blob])?;
-    }
-    term.flush()?;
     Ok(())
-}
-
-/// One `am_passage_files` row: path, SHA-256, segment, ordinal and spans.
-type FileRow = (String, String, i64, i64, Vec<u8>);
-
-fn rows_files(db: &Connection, repository: &str) -> Result<Vec<FileRow>> {
-    let mut statement = db.prepare_cached(
-        "SELECT path,sha256,segment,ordinal,spans FROM am_passage_files WHERE repository_id=?",
-    )?;
-    let found = statement
-        .query_map([repository], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })?
-        .collect::<crate::db::Result<Vec<_>>>()?;
-    Ok(found)
 }
 
 /// One indexed file a question reads: its path, SHA-256 and passages.
@@ -769,15 +652,15 @@ pub fn coverage(
     repository: &str,
     heads: &BTreeMap<String, String>,
 ) -> Result<Coverage> {
-    let segments = segments(db, repository)?;
-    let mut statement =
-        db.prepare_cached("SELECT path,sha256 FROM am_passage_files WHERE repository_id=?")?;
-    let indexed: HashMap<String, String> = statement
-        .query_map([repository], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<crate::db::Result<_>>()?;
+    let segments = db.passage_segments(repository)?;
+    let indexed: HashMap<String, String> = db
+        .indexed_files(repository)?
+        .into_iter()
+        .map(|file| (file.path, file.sha))
+        .collect();
     let mut coverage = Coverage {
         segments: segments.len(),
-        stale_format: segments.iter().any(|(_, format, ..)| *format != FORMAT),
+        stale_format: segments.iter().any(|s| s.format != FORMAT),
         ..Coverage::default()
     };
     for (path, sha) in heads {
@@ -799,16 +682,18 @@ impl Index {
         repository: &str,
         heads: &BTreeMap<String, String>,
     ) -> Result<Option<(Self, Coverage)>> {
-        let segments = segments(db, repository)?;
-        if segments.is_empty() || segments.iter().any(|(_, format, ..)| *format != FORMAT) {
+        let segments = db.passage_segments(repository)?;
+        if segments.is_empty() || segments.iter().any(|s| s.format != FORMAT) {
             return Ok(None);
         }
-        let mut found = rows_files(db, repository)?;
-        found.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut found = db.passage_files(repository)?;
+        found.sort_by(|a, b| a.path.cmp(&b.path));
         let mut files = Vec::with_capacity(found.len());
         let mut slots = HashMap::with_capacity(found.len());
         let mut covered = BTreeSet::new();
-        for (path, sha, segment, ordinal, spans) in found {
+        for file in found {
+            let (path, sha, segment, ordinal, spans) =
+                (file.path, file.sha, file.segment, file.ordinal, file.spans);
             if heads.get(&path) != Some(&sha) {
                 continue;
             }
@@ -838,7 +723,7 @@ impl Index {
             Self {
                 files,
                 slots,
-                segments: segments.iter().map(|(segment, ..)| *segment).collect(),
+                segments: segments.iter().map(|s| s.segment).collect(),
                 repository: repository.to_string(),
                 added: HashMap::new(),
             },
@@ -913,21 +798,13 @@ impl Index {
     /// one of [`USER`], [`ASSISTANT`] and [`IDENT`] before it): (file,
     /// passage, count), by file then passage.
     pub fn postings(&self, db: &Connection, term: &str) -> Result<Vec<(usize, u32, u32)>> {
-        let mut statement = db.prepare_cached(
-            "SELECT postings FROM am_passage_terms WHERE repository_id=? AND segment=? AND term=?",
-        )?;
         let mut found = Vec::new();
-        for segment in &self.segments {
-            let blob: Option<Vec<u8>> = statement
-                .query_row(params![self.repository, segment, term], |r| r.get(0))
-                .optional()?;
-            if let Some(blob) = blob {
-                each_posting(&blob, |ordinal, passage, count| {
-                    if let Some(&file) = self.slots.get(&(*segment, ordinal)) {
-                        found.push((file, passage, count));
-                    }
-                })?;
-            }
+        for (segment, blob) in db.passage_postings(&self.repository, &self.segments, term)? {
+            each_posting(&blob, |ordinal, passage, count| {
+                if let Some(&file) = self.slots.get(&(segment, ordinal)) {
+                    found.push((file, passage, count));
+                }
+            })?;
         }
         if let Some(added) = self.added.get(term) {
             found.extend_from_slice(added);
@@ -980,13 +857,7 @@ pub struct Totals {
 pub fn summary(db: &Connection, repository: &str) -> Result<Value> {
     let heads = crate::store::heads(db, repository)?;
     let coverage = coverage(db, repository, &heads)?;
-    let bytes: i64 = db
-        .query_row(
-            "SELECT coalesce(sum(length(postings)),0) FROM am_passage_terms WHERE repository_id=?",
-            [repository],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    let bytes = db.passage_postings_bytes(repository).unwrap_or(0);
     let state = if !coverage.exists() {
         "missing"
     } else if coverage.missing.is_empty() {
