@@ -14,6 +14,11 @@
 //! nothing, or this machine. It goes on from there at the time the cursor
 //! records ([`note_failure`]).
 use super::*;
+use graphicle_store_sql::connectors::{
+    active_connector, clear_stage, connector_cursor, document_is_present, drop_staged,
+    original_is_kept, present_document, put_aside_listing, save_cursor, set_last_sync,
+    staged_content,
+};
 
 /// Faults in a row after which the provider counts as down.
 const FAULTS: usize = 3;
@@ -79,27 +84,19 @@ const SHELVED: &str = "$shelved";
 pub(crate) struct Stored(Value);
 impl Stored {
     fn load(db: &Connection, repository: &str, connector: &str, id: &str) -> Result<Option<Self>> {
-        let Some(mut row) = one(
-            db,
-            "SELECT id,content,metadata FROM am_connector_docs WHERE connector_id=? AND id=? AND present=1",
-            params![connector, id],
-        )?
-        else {
+        let Some(mut row) = present_document(db, connector, id)? else {
             return Ok(None);
         };
         decode(&mut row, "metadata")?;
         // A document whose original is no longer held is read again with it.
         if let Some(sha) = row["metadata"]["provider_metadata"]["original_sha256"].as_str() {
-            let held = one(
+            let held = original_is_kept(
                 db,
-                "SELECT sha256 FROM am_original_documents WHERE repository_id=? AND source_id=? AND sha256=?",
-                params![
-                    repository,
-                    crate::invalidation::connector_document_id(connector, id),
-                    sha
-                ],
+                repository,
+                &crate::invalidation::connector_document_id(connector, id),
+                sha,
             )?;
-            if held.is_none() {
+            if !held {
                 row["metadata"]["provider_metadata"]["revision"] = Value::Null;
             }
         }
@@ -292,11 +289,11 @@ fn split(connector: &Value, item: Value) -> (Value, Option<Value>) {
 // The scan
 
 pub async fn sync(worker: &Worker, job: &Job) -> Result<Value> {
-    let mut connector = jobs::guarded(&worker.store, job, |db, _, _| {
-        one(
+    let mut connector = jobs::write(&worker.store, job, |db, _, _| {
+        active_connector(
             db,
-            "SELECT * FROM am_connectors WHERE repository_id=? AND id=? AND state='active'",
-            params![job.repository, string(&job.payload, "connector_id", 100)?],
+            &job.repository,
+            &string(&job.payload, "connector_id", 100)?,
         )?
         .ok_or_else(|| Error::bad("Connector unavailable"))
     })?;
@@ -317,12 +314,9 @@ pub async fn sync(worker: &Worker, job: &Job) -> Result<Value> {
         if pending {
             // The configuration changed under this scan (`connector.observe`
             // does that): what it holds answers another question.
-            jobs::guarded(&worker.store, job, |db, _, _| {
+            jobs::write(&worker.store, job, |db, _, _| {
                 ensure_connector(db, &connector)?;
-                db.execute(
-                    "DELETE FROM am_connector_stage WHERE connector_id=?",
-                    [s(&connector, "id")],
-                )?;
+                clear_stage(db, s(&connector, "id"))?;
                 write_cursor(db, &connector, &fresh)
             })?;
         }
@@ -384,12 +378,8 @@ async fn scan(worker: &Worker, job: &Job, connector: &Value, cursor: &mut Value)
     };
     let mut staged_bytes: usize = match cursor["staged_bytes"].as_u64() {
         Some(bytes) => usize::try_from(bytes).unwrap_or(usize::MAX),
-        None => jobs::guarded_read(&worker.store, job, |db, _, _| {
-            let bytes: i64 = db.query_row(
-                "SELECT coalesce(sum(octet_length(content)),0) FROM am_connector_stage WHERE connector_id=? AND scan_id!=?",
-                params![s(connector, "id"), shelf(&scan)],
-                |r| r.get(0),
-            )?;
+        None => jobs::read(&worker.store, job, |db, _, _| {
+            let bytes = staged_bytes_except(db, s(connector, "id"), &shelf(&scan))?;
             Ok(usize::try_from(bytes).unwrap_or(0))
         })?,
     };
@@ -420,7 +410,7 @@ async fn scan(worker: &Worker, job: &Job, connector: &Value, cursor: &mut Value)
             }
         };
         answered |= remote.calls > before;
-        jobs::guarded(&worker.store, job, |db, _, _| {
+        jobs::write(&worker.store, job, |db, _, _| {
             ensure_connector(db, connector)?;
             for item in found {
                 let id = document_id(connector, &item);
@@ -560,7 +550,7 @@ async fn scan(worker: &Worker, job: &Job, connector: &Value, cursor: &mut Value)
             faults = 0;
             progress(cursor);
         }
-        jobs::guarded(&worker.store, job, |db, _, _| {
+        jobs::write(&worker.store, job, |db, _, _| {
             ensure_connector(db, connector)?;
             jobs::renew(db, job)?;
             match outcome {
@@ -610,17 +600,14 @@ async fn scan(worker: &Worker, job: &Job, connector: &Value, cursor: &mut Value)
             .flatten()
             .filter_map(|id| id.as_str().map(str::to_string))
             .collect();
-        Some(jobs::guarded(&worker.store, job, |db, p, _| {
+        Some(jobs::write(&worker.store, job, |db, p, _| {
             ensure_connector(db, connector)?;
             snapshot_room(db, connector, &scan)?;
             let generation = activate(db, connector, &scan, full, &kept)?;
             // The documents are as fresh as the provider's last answer, which
             // is long ago when the scan ended on items it kept failing on.
             if let Some(reached) = cursor["reached"].as_str() {
-                db.execute(
-                    "UPDATE am_connectors SET last_sync=? WHERE id=?",
-                    params![reached, s(connector, "id")],
-                )?;
+                set_last_sync(db, s(connector, "id"), reached)?;
             }
             crate::doc_links::after_sync(db, &job.repository, s(connector, "id"), p)?;
             Ok(generation)
@@ -661,14 +648,10 @@ async fn read_item(
     let mut item = listed.clone();
     let mut stored = None;
     if let Some(id) = id {
-        let (forgotten, text, copy) = jobs::guarded_read(&remote.worker.store, remote.job, |db, _, _| {
+        let (forgotten, text, copy) = jobs::read(&remote.worker.store, remote.job, |db, _, _| {
             Ok((
                 crate::deletion::forgotten(db, s(connector, "id"), id)?,
-                one(
-                    db,
-                    "SELECT content FROM am_connector_stage WHERE connector_id=? AND scan_id=? AND id=?",
-                    params![s(connector, "id"), shelf(scan), id],
-                )?,
+                staged_content(db, s(connector, "id"), &shelf(scan), id)?,
                 Stored::load(db, &remote.job.repository, s(connector, "id"), id)?,
             ))
         })
@@ -730,12 +713,7 @@ fn settle(
         Outcome::Read(None) => {}
         Outcome::Skipped(error, fate) => {
             let present = match id {
-                Some(id) => one(
-                    db,
-                    "SELECT id FROM am_connector_docs WHERE connector_id=? AND id=? AND present=1",
-                    params![connector_id, id],
-                )?
-                .is_some(),
+                Some(id) => document_is_present(db, connector_id, id)?,
                 None => false,
             };
             match (fate, id) {
@@ -758,10 +736,7 @@ fn settle(
         }
     }
     if let Some(id) = id {
-        db.execute(
-            "DELETE FROM am_connector_stage WHERE connector_id=? AND scan_id=? AND id=?",
-            params![connector_id, shelf(scan), id],
-        )?;
+        drop_staged(db, connector_id, &shelf(scan), id)?;
     }
     Ok(())
 }
@@ -792,15 +767,13 @@ fn put_aside(
     id: &str,
     listed: &Value,
 ) -> Result<()> {
-    db.execute(
-        "INSERT INTO am_connector_stage VALUES(?,?,?,?,'','{}',?) ON CONFLICT(connector_id,scan_id,id) DO UPDATE SET content=excluded.content",
-        params![
-            s(connector, "id"),
-            shelf(scan),
-            id,
-            listed.to_string(),
-            connector["config"]["acl"].to_string()
-        ],
+    put_aside_listing(
+        db,
+        s(connector, "id"),
+        &shelf(scan),
+        id,
+        &listed.to_string(),
+        &connector["config"]["acl"].to_string(),
     )?;
     Ok(())
 }
@@ -841,14 +814,11 @@ fn keep_facts(remote: &Remote<'_>, cursor: &mut Value) -> bool {
     learned
 }
 fn write_cursor(db: &Connection, connector: &Value, cursor: &Value) -> Result<()> {
-    db.execute(
-        "UPDATE am_connectors SET cursor=? WHERE id=?",
-        params![cursor.to_string(), s(connector, "id")],
-    )?;
+    save_cursor(db, s(connector, "id"), &cursor.to_string())?;
     Ok(())
 }
 fn save(worker: &Worker, job: &Job, connector: &Value, cursor: &Value) -> Result<()> {
-    jobs::guarded(&worker.store, job, |db, _, _| {
+    jobs::write(&worker.store, job, |db, _, _| {
         ensure_connector(db, connector)?;
         write_cursor(db, connector, cursor)
     })
@@ -881,14 +851,10 @@ fn note_failure(
     if [StatusCode::CONFLICT, StatusCode::FORBIDDEN].contains(&error.status) {
         return Ok(());
     }
-    jobs::guarded(&worker.store, job, |db, _, _| {
+    jobs::write(&worker.store, job, |db, _, _| {
         ensure_connector(db, connector)?;
-        let row = one(
-            db,
-            "SELECT cursor FROM am_connectors WHERE id=?",
-            [s(connector, "id")],
-        )?
-        .ok_or_else(|| Error::conflict("Connector removed"))?;
+        let row = connector_cursor(db, s(connector, "id"))?
+            .ok_or_else(|| Error::conflict("Connector removed"))?;
         let mut cursor = match row["cursor"].as_str() {
             Some(text) => serde_json::from_str(text)?,
             None => Value::Null,

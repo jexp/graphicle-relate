@@ -1,21 +1,25 @@
 //! Workspace-bound authenticated encryption for provider secrets. The key is
 //! the device key file `vault.key`, unless an installed extension holds it
 //! ([`crate::extension::Extension::vault_key`]).
-use crate::db::params;
 use crate::{
     Error, Result, id, now,
-    store::{Store, one, s},
+    store::{Store, authorize_hash, invalidate, read_scope},
     string,
 };
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, Payload},
 };
+use graphicle_store::secrets::{Authority, OAuthStore, SealedSecret, SecretStore};
+use graphicle_store_sql::secrets::SqlVault;
 use rand::{RngCore, rngs::OsRng};
 use serde_json::{Value, json};
-use std::io::{Read, Write};
+use std::{
+    io::{Read, Write},
+    sync::Arc,
+};
 
-const MAX_WORKSPACE_SECRETS: i64 = 256;
+const MAX_WORKSPACE_SECRETS: usize = 256;
 
 struct ZeroizingKey([u8; 32]);
 
@@ -71,6 +75,26 @@ fn local_vault_key(path: &std::path::Path) -> Result<Option<[u8; 32]>> {
 }
 
 impl Store {
+    pub(crate) fn vault(&self) -> SqlVault {
+        SqlVault::new(
+            self.pool.clone(),
+            Arc::new(|db, workspace, hash, permission| {
+                authorize_hash(db, workspace, hash, permission)
+                    .map(|principal| principal.credential)
+                    .map_err(Into::into)
+            }),
+            Arc::new(|db, repository| invalidate(db, repository).map_err(Into::into)),
+        )
+    }
+    pub(crate) fn authority(&self, token: &str, permission: &str) -> Result<Authority> {
+        if token.len() > 512 {
+            return Err(Error::denied());
+        }
+        Ok(Authority {
+            principal_hash: graphicle_memory::text::sha256(token.as_bytes()),
+            permission: permission.into(),
+        })
+    }
     fn vault_key(&self) -> Result<[u8; 32]> {
         // An extension that holds the key answers for it, errors included.
         if let Some(key) = crate::extension::installed().vault_key(self) {
@@ -133,44 +157,30 @@ impl Store {
                 },
             )
             .map_err(|_| Error::bad("Credential encryption failed"))?;
-        self.transaction(|db| {
-            if counted {
-                let count: i64 = db.query_row(
-                    "SELECT COUNT(*) FROM am_secrets WHERE workspace_id=? AND name NOT LIKE 'oauth-verifier:%' AND name NOT LIKE 'oauth-config:%'",
-                    [workspace],
-                    |r| r.get(0),
-                )?;
-                if count >= MAX_WORKSPACE_SECRETS {
-                    return Err(Error::bad("Workspace credential limit reached"));
-                }
+        let sealed = SealedSecret {
+            id: identifier.clone(),
+            name: name.to_string(),
+            ciphertext: ciphertext.into(),
+            nonce: nonce.to_vec().into(),
+        };
+        if counted {
+            if !self
+                .vault()
+                .put_within(workspace, &sealed, &now(), MAX_WORKSPACE_SECRETS)?
+            {
+                return Err(Error::bad("Workspace credential limit reached"));
             }
-            db.execute(
-                "INSERT INTO am_secrets VALUES(?,?,?,?,?,?)",
-                params![
-                    identifier,
-                    workspace,
-                    name,
-                    ciphertext,
-                    nonce.as_slice(),
-                    now()
-                ],
-            )?;
-            Ok(())
-        })?;
+        } else {
+            self.vault().put(workspace, &sealed, &now())?;
+        }
         Ok(identifier)
     }
     pub fn secret(&self, workspace: &str, identifier: &str) -> Result<String> {
-        let db = self.connect()?;
-        let mut stmt = db.prepare(
-            "SELECT name,ciphertext,nonce FROM am_secrets WHERE workspace_id=? AND id=?",
-        )?;
-        let mut rows = stmt.query(params![workspace, identifier])?;
-        let row = rows
-            .next()?
+        let sealed = self
+            .vault()
+            .get(workspace, identifier)?
             .ok_or_else(|| Error::bad("Stored credential is unavailable"))?;
-        let name: String = row.get(0)?;
-        let bytes: Vec<u8> = row.get(1)?;
-        let nonce: Vec<u8> = row.get(2)?;
+        let (name, bytes, nonce) = (sealed.name, sealed.ciphertext.0, sealed.nonce.0);
         if nonce.len() != 12 {
             return Err(Error::bad("Credential integrity check failed"));
         }
@@ -195,9 +205,9 @@ impl Store {
             .map(|text| text.to_owned())
             .map_err(|_| Error::bad("Credential encoding invalid"))
     }
-    pub(crate) fn upsert_named_secret_in_tx(
+    pub(crate) fn upsert_named_secret(
         &self,
-        db: &crate::db::Connection,
+        by: &Authority,
         workspace: &str,
         name: &str,
         value: &str,
@@ -221,53 +231,39 @@ impl Store {
                 },
             )
             .map_err(|_| Error::bad("Credential encryption failed"))?;
-        db.execute(
-            "DELETE FROM am_secrets WHERE workspace_id=? AND name=?",
-            params![workspace, name],
-        )?;
-        db.execute(
-            "INSERT INTO am_secrets VALUES(?,?,?,?,?,?)",
-            params![
-                identifier,
-                workspace,
-                name,
-                ciphertext,
-                nonce.as_slice(),
-                now()
-            ],
+        self.vault().replace_named(
+            by,
+            workspace,
+            &SealedSecret {
+                id: identifier,
+                name: name.to_string(),
+                ciphertext: ciphertext.into(),
+                nonce: nonce.to_vec().into(),
+            },
+            &now(),
         )?;
         Ok(())
     }
     pub(crate) fn list_named_secrets(
         &self,
-        db: &crate::db::Connection,
         workspace: &str,
         prefix: &str,
     ) -> Result<Vec<(String, String)>> {
         let key = ZeroizingKey(self.vault_key()?);
         let cipher =
             Aes256Gcm::new_from_slice(&key.0).map_err(|_| Error::bad("Vault key invalid"))?;
-        let pattern = format!("{prefix}%");
-        let mut stmt = db.prepare(
-            "SELECT id,name,ciphertext,nonce FROM am_secrets WHERE workspace_id=? AND name LIKE ? ORDER BY name",
-        )?;
-        let mut rows = stmt.query(params![workspace, pattern])?;
         let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            let identifier: String = row.get(0)?;
-            let name: String = row.get(1)?;
-            let bytes: Vec<u8> = row.get(2)?;
-            let nonce: Vec<u8> = row.get(3)?;
-            if nonce.len() != 12 {
+        for sealed in self.vault().named(workspace, prefix)? {
+            if sealed.nonce.0.len() != 12 {
                 return Err(Error::bad("Credential integrity check failed"));
             }
-            let aad = format!("Graphicle/v1/{workspace}/{identifier}/{name}");
+            let aad = format!("Graphicle/v1/{workspace}/{}/{}", sealed.id, sealed.name);
             let plain = ZeroizingBytes(
                 cipher
                     .decrypt(
-                        Nonce::from_slice(&nonce),
+                        Nonce::from_slice(&sealed.nonce.0),
                         Payload {
-                            msg: &bytes,
+                            msg: &sealed.ciphertext.0,
                             aad: aad.as_bytes(),
                         },
                     )
@@ -276,12 +272,12 @@ impl Store {
             let text = std::str::from_utf8(&plain.0)
                 .map(|t| t.to_owned())
                 .map_err(|_| Error::bad("Credential encoding invalid"))?;
-            out.push((name, text));
+            out.push((sealed.name, text));
         }
         Ok(out)
     }
     pub fn put_credential(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized_read(workspace, token, "admin", |_, _| Ok(()))?;
+        self.read_as(&read_scope(workspace, token, "admin"), |_, _| Ok(()))?;
         let name = string(args, "name", 100)?;
         if name.starts_with("oauth-verifier:") || name.starts_with("oauth-config:") {
             return Err(Error::bad("Reserved credential name prefix"));
@@ -289,29 +285,28 @@ impl Store {
         let identifier = self.save_secret(workspace, name, string(args, "value", 32768)?)?;
         // Revalidate after writing; a concurrently revoked caller cannot use the result.
         if self
-            .authorized_read(workspace, token, "admin", |_, _| Ok(()))
+            .read_as(&read_scope(workspace, token, "admin"), |_, _| Ok(()))
             .is_err()
         {
-            self.connect()?
-                .execute("DELETE FROM am_secrets WHERE id=?", [&identifier])?;
+            self.vault().delete(&[&identifier])?;
             return Err(Error::denied());
         }
         Ok(json!({"id":identifier,"credential_ref":format!("secret:{identifier}"),"stored":true}))
     }
     pub fn list_credentials(&self, workspace: &str, token: &str) -> Result<Value> {
-        self.authorized_read(workspace,token,"admin",|db,_|Ok(json!(crate::store::rows(db,"SELECT id,name,updated_at FROM am_secrets WHERE workspace_id=? AND name NOT LIKE 'oauth-verifier:%' AND name NOT LIKE 'oauth-config:%' ORDER BY name",[workspace])?)))
+        self.read_as(&read_scope(workspace, token, "admin"), |_, _| Ok(()))?;
+        Ok(json!(self.vault().list(workspace)?))
     }
     pub fn remove_credential(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace,token,"admin",|db,_|{
-            let reference=string(args,"credential_ref",100)?;let identifier=reference.strip_prefix("secret:").ok_or_else(||Error::bad("Expected stored credential reference"))?;
-            let projects=crate::store::rows(db,"SELECT DISTINCT repository_id FROM am_connectors WHERE repository_id IN (SELECT id FROM repo_projects WHERE workspace_id=?) AND (credential_env=? OR credential_env IN (SELECT 'oauth:'||id FROM am_oauth_accounts WHERE workspace_id=? AND token_secret=?))",params![workspace,reference,workspace,identifier])?;
-            db.execute("UPDATE am_connectors SET state='paused',last_sync=NULL,generation=generation+1 WHERE repository_id IN (SELECT id FROM repo_projects WHERE workspace_id=?) AND credential_env IN (SELECT 'oauth:'||id FROM am_oauth_accounts WHERE workspace_id=? AND token_secret=?)",params![workspace,workspace,identifier])?;
-            let n=db.execute("DELETE FROM am_secrets WHERE workspace_id=? AND id=?",params![workspace,identifier])?;
-            // A removed secret immediately stops every connector referencing it.
-            db.execute("UPDATE am_connectors SET state='paused',last_sync=NULL,generation=generation+1 WHERE repository_id IN (SELECT id FROM repo_projects WHERE workspace_id=?) AND credential_env=?",params![workspace,reference])?;
-            for project in projects{db.execute("DELETE FROM am_model_cache WHERE repository_id=?",[s(&project,"repository_id")])?;crate::store::invalidate(db,s(&project,"repository_id"))?;}
-            Ok(json!({"removed":n>0}))
-        })
+        self.write_as(&read_scope(workspace, token, "admin"), |_, _| Ok(()))?;
+        let reference = string(args, "credential_ref", 100)?;
+        let identifier = reference
+            .strip_prefix("secret:")
+            .ok_or_else(|| Error::bad("Expected stored credential reference"))?;
+        let removal =
+            self.vault()
+                .remove(&self.authority(token, "admin")?, workspace, identifier)?;
+        Ok(json!({"removed":removal.removed}))
     }
     /// The credential a workspace's setting refers to ([`saved`]). The name of
     /// an environment variable is refused, also in a setting stored before.
@@ -320,21 +315,20 @@ impl Store {
             return self.secret(workspace, identifier);
         }
         if let Some(identifier) = reference.strip_prefix("oauth:") {
-            let account = one(
-                &self.connect()?,
-                "SELECT * FROM am_oauth_accounts WHERE workspace_id=? AND id=? AND state='active'",
-                params![workspace, identifier],
-            )?
-            .ok_or_else(|| Error::bad("Connected account is unavailable"))?;
-            if account["expires_at"]
-                .as_str()
+            let account = self
+                .vault()
+                .account(workspace, identifier, true)?
+                .ok_or_else(|| Error::bad("Connected account is unavailable"))?;
+            if account
+                .expires_at
+                .as_deref()
                 .is_some_and(|t| t < now().as_str())
             {
                 return Err(Error::bad(
                     "Connected account token expired; refresh the account",
                 ));
             }
-            return self.secret(workspace, s(&account, "token_secret"));
+            return self.secret(workspace, &account.token_secret);
         }
         Err(Error::bad(NOT_SAVED))
     }

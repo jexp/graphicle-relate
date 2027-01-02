@@ -1,14 +1,16 @@
 //! Bounded document decoding. Binary originals and extracted text have different identities.
-use crate::db::params;
 use crate::{Error, Result};
 use crate::{
     id, now,
-    store::{Store, decode, one, repo, s},
+    store::{Store, decode, repo, s},
     string,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use calamine::{
     Cell, CellType, Data, DataRef, Ods, Range, Reader, Sheets, Xls, Xlsb, Xlsx, XlsxError,
+};
+use graphicle_store_sql::connectors::{
+    Original, jsonl_connector, keep_original, original_document,
 };
 use quick_xml::{
     Reader as XmlReader,
@@ -1484,23 +1486,23 @@ fn is_forgotten_binary(
     if crate::deletion::forgotten(db, s(connector, "id"), source_id)? {
         return Ok(true);
     }
-    let namesakes = crate::store::rows(
+    let namesakes = graphicle_store_sql::connectors::jsonl_namesakes(
         db,
-        "SELECT id FROM am_connectors WHERE repository_id=? AND kind='jsonl' AND name=? AND id!=?",
-        params![repository, s(connector, "name"), s(connector, "id")],
+        repository,
+        s(connector, "name"),
+        s(connector, "id"),
     )?;
     if namesakes.is_empty()
-        || one(
+        || graphicle_store_sql::connectors::connector_holds_document(
             db,
-            "SELECT id FROM am_connector_docs WHERE connector_id=? AND id=?",
-            params![s(connector, "id"), source_id],
+            s(connector, "id"),
+            source_id,
         )?
-        .is_some()
     {
         return Ok(false);
     }
     for other in &namesakes {
-        if crate::deletion::forgotten(db, s(other, "id"), source_id)? {
+        if crate::deletion::forgotten(db, other, source_id)? {
             return Ok(true);
         }
     }
@@ -1517,14 +1519,10 @@ impl Store {
             return Err(Error::bad("Invalid document source ID"));
         }
         // Validate authorization, active jsonl connector, ACL, and tombstone BEFORE decoding/extracting.
-        self.authorized_read(workspace, token, "collect", |db, p| {
+        self.read_as(&crate::store::read_scope(workspace, token, "collect"), |db, p| {
             let repository = repo(db, p, repository_arg)?;
-            let mut connector = one(
-                db,
-                "SELECT * FROM am_connectors WHERE repository_id=? AND id=? AND kind='jsonl' AND state='active'",
-                params![s(&repository, "id"), connector_arg],
-            )?
-            .ok_or_else(|| Error::bad("Choose a file-import connector"))?;
+            let mut connector = jsonl_connector(db, s(&repository, "id"), connector_arg)?
+                .ok_or_else(|| Error::bad("Choose a file-import connector"))?;
             decode(&mut connector, "config")?;
             if !crate::memory::acl_allows(&connector["config"]["acl"], p) {
                 return Err(Error::denied());
@@ -1541,9 +1539,9 @@ impl Store {
             .decode(encoded)
             .map_err(|_| Error::bad("Invalid base64 document"))?;
         let parsed = extract(name, &bytes)?;
-        self.authorized(workspace,token,"collect",|db,p|{
+        self.write_as(&crate::store::read_scope(workspace, token, "collect"), |db,p|{
             let repository=repo(db,p,repository_arg)?;
-            let mut connector=one(db,"SELECT * FROM am_connectors WHERE repository_id=? AND id=? AND kind='jsonl' AND state='active'",params![s(&repository,"id"),connector_arg])?.ok_or_else(||Error::bad("Choose a file-import connector"))?;
+            let mut connector=jsonl_connector(db,s(&repository,"id"),connector_arg)?.ok_or_else(||Error::bad("Choose a file-import connector"))?;
             decode(&mut connector,"config")?;
             if !crate::memory::acl_allows(&connector["config"]["acl"],p){return Err(Error::denied());}
             let full_id=format!("connector:{}:{source_id}",s(&connector,"id"));
@@ -1555,12 +1553,12 @@ impl Store {
             crate::connectors::snapshot_room(db,&connector,&scan)?;
             crate::connectors::activate(db,&connector,&scan,false,&std::collections::BTreeSet::new())?;
             crate::doc_links::after_sync(db,s(&repository,"id"),s(&connector,"id"),p)?;
-            db.execute("INSERT INTO am_original_documents VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",params![s(&repository,"id"),s(&connector,"id"),full_id,s(&parsed,"original_sha256"),name,s(&parsed,"parser"),s(&parsed,"text_sha256"),bytes,now()])?;
+            keep_original(db,&Original{repository:s(&repository,"id"),connector:s(&connector,"id"),source:&full_id,original_sha256:s(&parsed,"original_sha256"),name,parser:s(&parsed,"parser"),text_sha256:s(&parsed,"text_sha256"),bytes:&bytes,at:&now()})?;
             Ok(json!({"source_id":full_id,"original_sha256":parsed["original_sha256"],"text_sha256":parsed["text_sha256"],"parser":parsed["parser"],"unreadable_pages":parsed["unreadable_pages"],"original_retained":true}))
         })
     }
     pub fn original_document(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized_read(workspace,token,"read",|db,p|{
+        self.read_as(&crate::store::read_scope(workspace, token, "read"), |db,p|{
             let repository=repo(db,p,string(args,"repository_id",100)?)?;
             let docs=crate::memory::documents(db,&repository,p)?;
             let source_id=string(args,"source_id",1500)?;
@@ -1568,12 +1566,9 @@ impl Store {
             if args["sha256"].as_str().is_some_and(|expected|expected!=s(doc,"sha256")) || args["original_sha256"].as_str().is_some_and(|expected|expected!=s(&doc["metadata"],"original_sha256")) {
                 return Err(Error::conflict("The original document changed; reopen the current source"));
             }
-            let mut stmt=db.prepare("SELECT sha256,name,parser,text_sha256,bytes FROM am_original_documents WHERE repository_id=? AND source_id=? AND text_sha256=? AND sha256=? LIMIT 1")?;
-            let mut rows=stmt.query(params![s(&repository,"id"),source_id,s(doc,"sha256"),s(&doc["metadata"],"original_sha256")])?;
-            let row=rows.next()?.ok_or_else(||Error::bad("Original binary object unavailable"))?;
-            let bytes:Vec<u8>=row.get(4)?;let hash:String=row.get(0)?;
-            if graphicle_memory::text::sha256(&bytes)!=hash{return Err(Error::bad("Original document integrity check failed"));}
-            Ok(json!({"name":row.get::<_,String>(1)?,"parser":row.get::<_,String>(2)?,"sha256":hash,"base64":STANDARD.encode(bytes)}))
+            let original=original_document(db,s(&repository,"id"),source_id,s(doc,"sha256"),s(&doc["metadata"],"original_sha256"))?.ok_or_else(||Error::bad("Original binary object unavailable"))?;
+            if graphicle_memory::text::sha256(&original.bytes)!=original.sha256{return Err(Error::bad("Original document integrity check failed"));}
+            Ok(json!({"name":original.name,"parser":original.parser,"sha256":original.sha256,"base64":STANDARD.encode(original.bytes)}))
         })
     }
 }

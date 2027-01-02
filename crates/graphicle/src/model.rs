@@ -906,36 +906,6 @@ fn request_failure(what: &str, error: &reqwest::Error) -> String {
         graphicle::net::with_hint(format!("{what}: {causes}"))
     }
 }
-/// Whether `message` is the error of a model call that a later try may pass:
-/// the provider was busy, failed on its own side or did not answer in time,
-/// or the queue to the workers was away. The words are the ones written here
-/// and in `distributed`: a call that ran on another machine comes back as its
-/// words only.
-pub(crate) fn transient(message: &str) -> bool {
-    if let Some(rest) = message.strip_prefix("Provider returned HTTP ") {
-        let status = rest.split(|c: char| !c.is_ascii_digit()).next();
-        return matches!(
-            status.and_then(|status| status.parse::<u16>().ok()),
-            Some(408 | 429 | 500..=599)
-        );
-    }
-    [
-        "Provider connection timed out",
-        "Provider request timed out",
-        "Could not establish the provider connection",
-        "Provider request failed before a response",
-        "Provider response interrupted",
-        "Embedding provider request failed",
-        "Worker model request timed out",
-        "Distributed inference timed out",
-        "Distributed queue is full",
-        "Queue operation failed",
-        "Queue connection timed out",
-        "Queue authentication or connection failed",
-    ]
-    .iter()
-    .any(|start| message.starts_with(start))
-}
 pub async fn bounded_json(mut response: reqwest::Response) -> Result<Value> {
     if !response.status().is_success() {
         return Err(Error::bad(format!(
@@ -2279,8 +2249,9 @@ pub async fn embed_role(
 mod tests {
     use super::{
         Config, Profile, checked_url, http_hosts, provider_url_with, refusal_message, reply,
-        request_body, transient,
+        request_body,
     };
+    use graphicle_store_sql::jobs::transient;
     use serde_json::{Value, json};
     use std::time::Instant;
 

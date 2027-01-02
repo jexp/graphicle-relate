@@ -1,9 +1,8 @@
 //! Waiting, for `graphicle sync`: for the store's write lock another process
 //! holds ([`patiently`]), and with `--wait` for the graph and the links of
 //! what was synced ([`complete`]).
-use crate::db::params;
 use crate::local::{self, Session};
-use crate::store::{Store, one, rows, s};
+use crate::store::{Store, s};
 use crate::{Error, Result, jobs, now};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -22,16 +21,10 @@ pub fn holder(store: &Store) -> String {
     let session = if postgres {
         store
             .read(|db| {
-                one(
+                Ok(graphicle_store_sql::jobs::write_lock_holder(
                     db,
-                    "SELECT a.application_name AS name,a.pid,\
-                     CAST(extract(epoch FROM clock_timestamp()-a.xact_start) AS bigint) AS seconds \
-                     FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid \
-                     WHERE l.locktype='advisory' AND l.granted AND l.objsubid=1 \
-                     AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database()) \
-                     AND ((l.classid::bigint << 32) | l.objid::bigint)=? LIMIT 1",
-                    params![store.pool.lock_key],
-                )
+                    store.pool.lock_key,
+                )?)
             })
             .ok()
             .flatten()
@@ -39,17 +32,8 @@ pub fn holder(store: &Store) -> String {
         None
     };
     let running: Vec<String> = store
-        .read(|db| {
-            rows(
-                db,
-                "SELECT DISTINCT kind FROM am_jobs WHERE state='running' AND lease_until>=? AND memory_namespace IS NULL ORDER BY kind",
-                params![now()],
-            )
-        })
-        .unwrap_or_default()
-        .iter()
-        .map(|row| s(row, "kind").to_string())
-        .collect();
+        .read(|db| Ok(graphicle_store_sql::jobs::running_kinds(db, &now(), true)?))
+        .unwrap_or_default();
     let mut text = match &session {
         Some(row) => {
             let name = match s(row, "name") {
@@ -223,26 +207,14 @@ fn request(store: &Store, session: &Session, repository: &str) -> Result<String>
 fn open_jobs(store: &Store, session: &Session, repository: &str) -> Result<BTreeSet<String>> {
     let (open, last) =
         store.authorized_read(&session.workspace, &session.capability, "read", |db, p| {
-            let open = rows(
-                db,
-                "SELECT j.id FROM am_jobs j JOIN repo_projects r ON r.id=j.repository_id \
-                 WHERE r.workspace_id=? AND j.memory_namespace IS NULL AND j.kind='link' \
-                 AND j.state IN ('queued','retry','running')",
-                [&p.workspace],
-            )?;
-            let last = one(
-                db,
-                "SELECT j.state FROM am_jobs j JOIN repo_projects r ON r.id=j.repository_id \
-                 WHERE r.workspace_id=? AND j.memory_namespace IS NULL AND j.kind='link' \
-                 ORDER BY j.updated_at DESC LIMIT 1",
-                [&p.workspace],
-            )?;
+            let open = graphicle_store_sql::jobs::open_link_jobs(db, &p.workspace)?;
+            let last = graphicle_store_sql::jobs::last_link_state(db, &p.workspace)?;
             Ok((open, last))
         })?;
-    if open.is_empty() && last.is_some_and(|last| last["state"] != "complete") {
+    if open.is_empty() && last.is_some_and(|last| last != "complete") {
         return Ok(BTreeSet::from([request(store, session, repository)?]));
     }
-    Ok(open.iter().map(|row| s(row, "id").to_string()).collect())
+    Ok(open.into_iter().collect())
 }
 
 /// Wait for every `link` job of the workspace that waits or runs now
@@ -260,13 +232,8 @@ fn links(store: &Store, session: &Session, repository: &str) -> Result<Value> {
         // One job of a workspace runs at a time: the others wait for it.
         let mut running = false;
         for id in open.clone() {
-            let Some(row) = store.read(|db| {
-                one(
-                    db,
-                    "SELECT state,result,error,repository_id,lease_until FROM am_jobs WHERE id=? AND memory_namespace IS NULL",
-                    params![id],
-                )
-            })?
+            let Some(row) =
+                store.read(|db| Ok(graphicle_store_sql::jobs::job_progress(db, &id)?))?
             else {
                 // Its project was deleted.
                 open.remove(&id);

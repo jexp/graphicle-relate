@@ -18,8 +18,8 @@
 //!
 //! The instructions port a research observer that raised the same thinking
 //! reader's accuracy on LongMemEval-S (with a local judge).
-use crate::db::{Connection, params};
-use crate::store::{decode, one, rows, s};
+use crate::db::Connection;
+use crate::store::s;
 use crate::{Error, Result, digest, integer, now, string};
 use crate::{
     invalidation,
@@ -27,6 +27,8 @@ use crate::{
     memory, model, workflows,
 };
 use graphicle_memory::text;
+use graphicle_store::observer::{NewObserverNotes, ObserverStore};
+use graphicle_store_sql::observer::SqlObserver;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,7 +39,7 @@ pub const CONTRACT: &str = "graphicle.observer.v1";
 // semantics.
 const STEP_SALT: &str = "graphicle.observer.v1";
 /// Dependency kind in `gf_dependencies` / `gf_stale`.
-pub const NOTE: &str = "observer_note";
+pub use graphicle_store::observer::NOTE;
 pub const AUTHORITY: &str = "unreviewed_model_observation";
 /// Shortest accepted supporting quote, in bytes.
 const MIN_QUOTE: usize = 3;
@@ -295,9 +297,13 @@ fn record_empty(
     replies: usize,
     profile: &model::Profile,
 ) -> Result<()> {
-    let kept = db.execute(
-        "UPDATE am_observer_notes SET step_key=?,created_at=? WHERE repository_id=? AND source_id=? AND source_sha256=? AND source_version=?",
-        params![empty_step(key, replies), now(), job.repository, s(doc, "id"), s(doc, "sha256"), s(doc, "version")],
+    let kept = SqlObserver(db).restep(
+        &job.repository,
+        s(doc, "id"),
+        s(doc, "sha256"),
+        s(doc, "version"),
+        &empty_step(key, replies),
+        &now(),
     )?;
     if kept == 0 {
         write_notes(db, p, job, doc, &empty_step(key, replies), profile, &[], 0)?;
@@ -317,13 +323,21 @@ fn write_notes(
     notes: &[Value],
     lost: usize,
 ) -> Result<()> {
-    db.execute(
-        "INSERT INTO am_observer_notes(repository_id,source_id,source_sha256,source_version,step_key,model_key,principal_hash,job_id,source_order,session_date,notes,dropped,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(repository_id,source_id) DO UPDATE SET source_sha256=excluded.source_sha256,source_version=excluded.source_version,step_key=excluded.step_key,model_key=excluded.model_key,principal_hash=excluded.principal_hash,job_id=excluded.job_id,source_order=excluded.source_order,session_date=excluded.session_date,notes=excluded.notes,dropped=excluded.dropped,created_at=excluded.created_at",
-        params![job.repository, s(doc, "id"), s(doc, "sha256"), s(doc, "version"), step,
-            model::key(profile), job.principal_hash, job.id,
-            episode_order(doc).unwrap_or_default(), session_date(doc),
-            json!(notes).to_string(), lost as i64, now()],
-    )?;
+    SqlObserver(db).upsert(&NewObserverNotes {
+        repository: job.repository.clone(),
+        source_id: s(doc, "id").into(),
+        source_sha256: s(doc, "sha256").into(),
+        source_version: s(doc, "version").into(),
+        step_key: step.into(),
+        model_key: model::key(profile),
+        principal_hash: job.principal_hash.clone(),
+        job_id: job.id.clone(),
+        source_order: episode_order(doc).unwrap_or_default(),
+        session_date: session_date(doc),
+        notes: json!(notes).to_string(),
+        dropped: lost as i64,
+        created_at: now(),
+    })?;
     let artifact = artifact_id(&job.repository, s(doc, "id"));
     invalidation::forget_dependent(db, &p.workspace, (NOTE, artifact.as_str()))?;
     invalidation::record_document_dependencies(
@@ -349,7 +363,7 @@ pub async fn execute(worker: &Worker, original: &Job) -> Result<Value> {
         .map(str::to_string)
         .collect();
     let prefixes: Vec<&str> = prefixes.iter().map(String::as_str).collect();
-    let documents = jobs::guarded_read(&worker.store, &job, |db, p, repo| {
+    let documents = jobs::read(&worker.store, &job, |db, p, repo| {
         memory::documents(db, repo, p)
     })?;
     let selected = units(&documents, &prefixes);
@@ -358,16 +372,20 @@ pub async fn execute(worker: &Worker, original: &Job) -> Result<Value> {
     let mut without_notes = 0usize;
     let (mut kept, mut dropped) = (0usize, 0usize);
     let mut budget_exhausted = false;
+    let observed: BTreeMap<String, (String, String)> =
+        jobs::read(&worker.store, &job, |db, _, _| {
+            Ok(SqlObserver(db)
+                .steps(&job.repository)?
+                .into_iter()
+                .map(|n| (n.source_id, (n.source_sha256, n.step_key)))
+                .collect())
+        })?;
     'units: for doc in &selected {
         let key = recipe.key(doc);
-        let stored = jobs::guarded_read(&worker.store, &job, |db, _, _| {
-            one(
-                db,
-                "SELECT step_key FROM am_observer_notes WHERE repository_id=? AND source_id=? AND source_sha256=?",
-                params![job.repository, s(doc, "id"), s(doc, "sha256")],
-            )
-        })?;
-        let stored = stored.as_ref().map_or("", |row| s(row, "step_key"));
+        let stored = observed
+            .get(s(doc, "id"))
+            .filter(|(sha, _)| sha == s(doc, "sha256"))
+            .map_or("", |(_, step)| step.as_str());
         if settled(stored, &key) {
             reused += 1;
             continue;
@@ -385,7 +403,7 @@ pub async fn execute(worker: &Worker, original: &Job) -> Result<Value> {
                     too_long += 1;
                 } else {
                     // Asking again does not fit, now or in a later round.
-                    jobs::guarded(&worker.store, &job, |db, p, _| {
+                    jobs::write(&worker.store, &job, |db, p, _| {
                         record_empty(db, p, &job, doc, &key, EMPTY_REPLIES, profile)
                     })?;
                     without_notes += 1;
@@ -403,7 +421,7 @@ pub async fn execute(worker: &Worker, original: &Job) -> Result<Value> {
             dropped += lost;
             if notes.is_empty() {
                 empty += 1;
-                jobs::guarded(&worker.store, &job, |db, p, _| {
+                jobs::write(&worker.store, &job, |db, p, _| {
                     record_empty(db, p, &job, doc, &key, empty, profile)
                 })?;
                 if empty < EMPTY_REPLIES {
@@ -413,7 +431,7 @@ pub async fn execute(worker: &Worker, original: &Job) -> Result<Value> {
                 break;
             }
             kept += notes.len();
-            jobs::guarded(&worker.store, &job, |db, p, _| {
+            jobs::write(&worker.store, &job, |db, p, _| {
                 write_notes(db, p, &job, doc, &key, profile, &notes, lost)
             })?;
             processed += 1;
@@ -438,38 +456,32 @@ pub async fn execute(worker: &Worker, original: &Job) -> Result<Value> {
 pub fn notes_for(db: &Connection, repository: &str, documents: &[Value]) -> Result<Vec<Value>> {
     let current: BTreeMap<&str, &Value> = documents.iter().map(|d| (s(d, "id"), d)).collect();
     let mut out = Vec::new();
-    let mut stored = rows(
-        db,
-        "SELECT source_id,source_sha256,source_version,source_order,session_date,notes FROM am_observer_notes WHERE repository_id=? ORDER BY source_order,source_id",
-        [repository],
-    )?;
+    let mut ordered = SqlObserver(db).notes(repository)?;
     // Read from the source, not from the row: rows written before a date
     // form was understood have no order.
-    for row in &mut stored {
+    for stored in &mut ordered {
         if let Some(order) = current
-            .get(s(row, "source_id"))
+            .get(stored.source_id.as_str())
             .and_then(|doc| episode_order(doc))
         {
-            row["source_order"] = json!(order);
+            stored.source_order = order;
         }
     }
-    stored.sort_by(|a, b| {
-        (s(a, "source_order"), s(a, "source_id")).cmp(&(s(b, "source_order"), s(b, "source_id")))
-    });
-    for mut row in stored {
-        let Some(doc) = current.get(s(&row, "source_id")) else {
+    ordered.sort_by(|a, b| (&a.source_order, &a.source_id).cmp(&(&b.source_order, &b.source_id)));
+    for stored in ordered {
+        let Some(doc) = current.get(stored.source_id.as_str()) else {
             continue;
         };
-        if doc["sha256"] != row["source_sha256"] || doc["version"] != row["source_version"] {
+        if doc["sha256"] != stored.source_sha256 || doc["version"] != stored.source_version {
             continue;
         }
-        decode(&mut row, "notes")?;
-        for (i, note) in row["notes"].as_array().into_iter().flatten().enumerate() {
+        let notes: Value = serde_json::from_str(&stored.notes)?;
+        for (i, note) in notes.as_array().into_iter().flatten().enumerate() {
             // Notes written under the earlier entity and preference profiles
             // also stored names, labels and topics; they read as plain notes.
             out.push(
-                json!({"id":format!("note:{}:{i}",s(&row,"source_id")),"source_id":row["source_id"],
-                "title":doc["title"],"session_date":row["session_date"],"order":row["source_order"],
+                json!({"id":format!("note:{}:{i}",stored.source_id),"source_id":stored.source_id,
+                "title":doc["title"],"session_date":stored.session_date,"order":stored.source_order,
                 "text":note["text"],"evidence":note["evidence"]}),
             );
         }
@@ -1218,122 +1230,40 @@ pub fn forget_source(
     repository: &str,
     source: &str,
 ) -> Result<usize> {
-    let removed = db.execute(
-        "DELETE FROM am_observer_notes WHERE repository_id=? AND source_id=?",
-        params![repository, source],
-    )?;
+    let removed = SqlObserver(db).forget_source(repository, source)?;
     let artifact = artifact_id(repository, source);
     invalidation::forget_dependent(db, workspace, (NOTE, &artifact))?;
     invalidation::clear_stale(db, workspace, NOTE, &artifact)?;
-    forget_reflection(db, repository, source)?;
     Ok(removed)
 }
 
-/// Batched form of [`forget_source`] for many sources of one repository:
-/// deletes observer notes, dependency edges, and stale markers in batched
-/// statements, and checks `am_observer_reflections` once per repository.
+/// Batched form of [`forget_source`] for many sources of one repository.
 pub fn forget_sources(
     db: &Connection,
     workspace: &str,
     repository: &str,
     sources: &[String],
 ) -> Result<usize> {
-    if sources.is_empty() {
-        return Ok(0);
-    }
-    let sqlite = db.engine() == crate::db::Engine::Sqlite;
-    let mut removed = 0usize;
-    let delete_notes_sql = if sqlite {
-        "DELETE FROM am_observer_notes WHERE repository_id=? AND source_id IN (SELECT value FROM json_each(?))"
-    } else {
-        "DELETE FROM am_observer_notes WHERE repository_id=? AND source_id = ANY(CAST(?::text AS text[]))"
-    };
-    let mut delete_notes = db.prepare_cached(delete_notes_sql)?;
-    let mut artifacts: Vec<String> = Vec::with_capacity(sources.len());
-    for source in sources {
-        artifacts.push(artifact_id(repository, source));
-    }
-    for chunk in sources.chunks(crate::db::Batch::ROWS) {
-        let arg = if sqlite {
-            json!(chunk).to_string()
-        } else {
-            crate::db::text_array(chunk)
-        };
-        removed += delete_notes.execute(params![repository, arg])?;
-    }
+    let removed = SqlObserver(db).forget_sources(repository, sources)?;
+    let artifacts: Vec<String> = sources
+        .iter()
+        .map(|source| artifact_id(repository, source))
+        .collect();
     invalidation::forget_dependents_many(db, workspace, NOTE, &artifacts)?;
     invalidation::clear_stale_many(db, workspace, NOTE, &artifacts)?;
-    forget_reflection_any(db, repository, sources)?;
     Ok(removed)
-}
-
-/// Delete the project's observer reflection when it consumed any of `sources`.
-fn forget_reflection_any(db: &Connection, repository: &str, sources: &[String]) -> Result<usize> {
-    let Some(mut row) = one(
-        db,
-        "SELECT sources FROM am_observer_reflections WHERE repository_id=?",
-        [repository],
-    )?
-    else {
-        return Ok(0);
-    };
-    decode(&mut row, "sources")?;
-    let wanted: std::collections::HashSet<&str> = sources.iter().map(String::as_str).collect();
-    if row["sources"].as_array().is_some_and(|v| {
-        v.iter()
-            .filter_map(Value::as_str)
-            .any(|x| wanted.contains(x))
-    }) {
-        return Ok(db.execute(
-            "DELETE FROM am_observer_reflections WHERE repository_id=?",
-            [repository],
-        )?);
-    }
-    Ok(0)
-}
-
-/// Delete the project's observer reflection when it consumed `source`. The
-/// reflection job is not supported (unit `observer-reflection`), but a
-/// store an earlier release wrote can still hold one in
-/// `am_observer_reflections`, and it must not outlive a source it was built
-/// from. Certified forgetting erases it too (`deletion`).
-fn forget_reflection(db: &Connection, repository: &str, source: &str) -> Result<usize> {
-    let Some(mut row) = one(
-        db,
-        "SELECT sources FROM am_observer_reflections WHERE repository_id=?",
-        [repository],
-    )?
-    else {
-        return Ok(0);
-    };
-    decode(&mut row, "sources")?;
-    if row["sources"]
-        .as_array()
-        .is_some_and(|v| v.iter().any(|x| x == source))
-    {
-        return Ok(db.execute(
-            "DELETE FROM am_observer_reflections WHERE repository_id=?",
-            [repository],
-        )?);
-    }
-    Ok(0)
 }
 
 /// A connector document changed or was removed: delete its notes wherever
 /// they were written (connector document ids are globally prefixed).
 pub fn forget_document(db: &Connection, workspace: &str, document: &str) -> Result<usize> {
-    let mut removed = 0;
-    for row in rows(
-        db,
-        "SELECT DISTINCT repository_id FROM am_observer_notes WHERE source_id=?",
-        [document],
-    )? {
-        removed += forget_source(db, workspace, s(&row, "repository_id"), document)?;
+    let repositories = SqlObserver(db).forget_document(document)?;
+    for repository in &repositories {
+        let artifact = artifact_id(repository, document);
+        invalidation::forget_dependent(db, workspace, (NOTE, &artifact))?;
+        invalidation::clear_stale(db, workspace, NOTE, &artifact)?;
     }
-    for row in rows(db, "SELECT repository_id FROM am_observer_reflections", [])? {
-        forget_reflection(db, s(&row, "repository_id"), document)?;
-    }
-    Ok(removed)
+    Ok(repositories.len())
 }
 
 pub fn status(
@@ -1347,17 +1277,18 @@ pub fn status(
     let mut current = 0;
     let mut stale = 0;
     let mut notes = 0;
+    let stored: BTreeMap<String, _> = SqlObserver(db)
+        .notes(repository)?
+        .into_iter()
+        .map(|n| (n.source_id.clone(), n))
+        .collect();
     for doc in &selected {
-        match one(
-            db,
-            "SELECT source_sha256,step_key,notes FROM am_observer_notes WHERE repository_id=? AND source_id=?",
-            params![repository, s(doc, "id")],
-        )? {
-            Some(mut row) if row["source_sha256"] == doc["sha256"] => {
-                decode(&mut row, "notes")?;
-                let held = row["notes"].as_array().map_or(0, Vec::len);
+        match stored.get(s(doc, "id")) {
+            Some(row) if row.source_sha256 == s(doc, "sha256") => {
+                let list: Value = serde_json::from_str(&row.notes)?;
+                let held = list.as_array().map_or(0, Vec::len);
                 // Asked, but no reply had a usable note yet.
-                if held == 0 && awaiting(s(&row, "step_key")) {
+                if held == 0 && awaiting(&row.step_key) {
                     continue;
                 }
                 current += 1;

@@ -24,12 +24,14 @@
 //! here buffer nothing: each one observes every unobserved source, and the
 //! decision after it re-counts all of them, so a tail that keeps the total at
 //! or above the threshold queues the next round at once.
-use crate::db::{Connection, params};
+use crate::db::Connection;
 use crate::{
     Error, Result, integer, jobs, memory, model, observer,
-    store::{Principal, Store, authorize_hash, decode, repo, rows, s},
+    store::{Principal, Store, authorize_hash, decode, repo, s},
     string,
 };
+use graphicle_store::observer::ObserverStore;
+use graphicle_store_sql::observer::SqlObserver;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -107,11 +109,7 @@ impl Store {
     ) -> Result<Vec<Value>> {
         let connectors = {
             let db = self.connect()?;
-            rows(
-                &db,
-                "SELECT c.id,c.repository_id,c.config,c.generation,p.workspace_id,w.capability_hash FROM am_connectors c JOIN repo_projects p ON p.id=c.repository_id JOIN workspaces w ON w.id=p.workspace_id WHERE c.state='active' AND json_type(c.config,'$.observe')='object' AND (?1::text IS NULL OR c.id=?1) ORDER BY c.id",
-                [connector],
-            )?
+            graphicle_store_sql::connectors::connectors_observing(&db, connector)?
         };
         let mut decisions = Vec::new();
         for mut connector in connectors {
@@ -176,37 +174,27 @@ fn left_over(
     connector: &str,
     waiting: &[&Value],
 ) -> Result<bool> {
-    let mut last = rows(
+    let Some(mut last) = graphicle_store_sql::job_admin::last_complete_round_of_connector(
         db,
-        "SELECT state,result,created_at FROM am_jobs WHERE repository_id=? AND kind=? AND state='complete' AND json_extract(payload,'$.auto.connector_id')=? AND memory_namespace IS NOT DISTINCT FROM ? ORDER BY created_at DESC,rowid DESC LIMIT 1",
-        params![
-            repository,
-            observer::KIND,
-            connector,
-            p.memory_scope().bind()
-        ],
-    )?;
-    for round in &mut last {
-        decode(round, "result")?;
-    }
-    if !unfinished(&last.iter().collect::<Vec<_>>()) {
+        repository,
+        observer::KIND,
+        connector,
+        p.memory_scope().bind(),
+    )?
+    else {
+        return Ok(false);
+    };
+    decode(&mut last, "result")?;
+    if !unfinished(&[&last]) {
         return Ok(false);
     }
     // When each text was first seen; a sync that lists it again keeps that.
     let prefix = format!("connector:{connector}:");
-    let there: BTreeSet<(String, String)> = rows(
-        db,
-        "SELECT id,sha256 FROM am_connector_versions WHERE connector_id=? AND created_at<=?",
-        params![connector, s(&last[0], "created_at")],
-    )?
-    .iter()
-    .map(|row| {
-        (
-            format!("{prefix}{}", s(row, "id")),
-            s(row, "sha256").to_string(),
-        )
-    })
-    .collect();
+    let there: BTreeSet<(String, String)> =
+        graphicle_store_sql::connectors::versions_seen_by(db, connector, s(&last, "created_at"))?
+            .into_iter()
+            .map(|(id, sha)| (format!("{prefix}{id}"), sha))
+            .collect();
     Ok(waiting
         .iter()
         .any(|d| there.contains(&(s(d, "id").to_string(), s(d, "sha256").to_string()))))
@@ -221,23 +209,18 @@ fn blocked_reason(
     // One automatic round at a time per connector, across generations. A
     // reflection round queued before the archive stays queued (no edition
     // runs it) and is not waited for.
-    let active: i64 = db.query_row(
-        "SELECT count(*) FROM am_jobs WHERE repository_id=? AND kind=? AND state IN ('queued','retry','running') AND json_extract(payload,'$.auto.connector_id')=?",
-        params![repository_id, observer::KIND, id],
-        |r| r.get(0),
-    )?;
-    if active > 0 {
+    let (active, failed) = graphicle_store_sql::job_admin::auto_round_state(
+        db,
+        repository_id,
+        observer::KIND,
+        id,
+        generation,
+    )
+    .map_err(crate::deletion::failed)?;
+    if active {
         return Ok(Some("round in progress"));
     }
-    let rounds = rows(
-        db,
-        "SELECT state FROM am_jobs WHERE repository_id=? AND kind=? AND json_extract(payload,'$.auto.connector_id')=? AND json_extract(payload,'$.auto.generation')=? ORDER BY created_at,rowid",
-        params![repository_id, observer::KIND, id, generation],
-    )?;
-    if rounds
-        .iter()
-        .any(|r| ["failed", "cancelled"].contains(&s(r, "state")))
-    {
+    if failed {
         return Ok(Some("a round failed; waiting for the next import or sync"));
     }
     Ok(None)
@@ -270,19 +253,22 @@ fn prepare_decide(
     // One automatic round at a time per connector, across generations. A
     // reflection round queued before the archive stays queued (no edition
     // runs it) and is not waited for.
-    let active: i64 = db.query_row(
-        "SELECT count(*) FROM am_jobs WHERE repository_id=? AND kind=? AND state IN ('queued','retry','running') AND json_extract(payload,'$.auto.connector_id')=?",
-        params![repository_id, observer::KIND, id],
-        |r| r.get(0),
+    let active = graphicle_store_sql::job_admin::active_rounds_of_connector(
+        db,
+        repository_id,
+        observer::KIND,
+        id,
     )?;
     if active > 0 {
         decision["reason"] = json!("round in progress");
         return Ok(Err(decision));
     }
-    let mut rounds = rows(
+    let mut rounds = graphicle_store_sql::job_admin::rounds_of_connector(
         db,
-        "SELECT kind,state,result FROM am_jobs WHERE repository_id=? AND kind=? AND json_extract(payload,'$.auto.connector_id')=? AND json_extract(payload,'$.auto.generation')=? ORDER BY created_at,rowid",
-        params![repository_id, observer::KIND, id, generation],
+        repository_id,
+        observer::KIND,
+        id,
+        generation,
     )?;
     for round in &mut rounds {
         decode(round, "result")?;
@@ -301,14 +287,11 @@ fn prepare_decide(
     let args = observe_args(policy, repository_id, &prefix);
     let (_, profile) = config.profile(args["model"].as_str())?;
     let recipe = observer::Recipe::new(&args, profile)?;
-    let observed: BTreeMap<String, String> = rows(
-        db,
-        "SELECT source_id,step_key FROM am_observer_notes WHERE repository_id=?",
-        [repository_id],
-    )?
-    .iter()
-    .map(|r| (s(r, "source_id").to_string(), s(r, "step_key").to_string()))
-    .collect();
+    let observed: BTreeMap<String, String> = SqlObserver(db)
+        .steps(repository_id)?
+        .into_iter()
+        .map(|n| (n.source_id, n.step_key))
+        .collect();
     let waiting: Vec<&Value> = documents
         .iter()
         .filter(|d| s(d, "id").starts_with(&prefix))

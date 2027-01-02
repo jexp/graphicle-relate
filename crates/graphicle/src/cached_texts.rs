@@ -8,12 +8,15 @@
 //! An entry is a vector another store may use too. Removing it costs that
 //! store one embedding call; leaving it would keep a trace of forgotten text.
 use crate::db::Connection;
-use crate::deletion::Scope;
+use crate::deletion::{Scope, failed};
 use crate::embedding_cache;
 use crate::outgoing::{self, Secrets};
 use crate::passage_index::{CHARACTERS, TOKENS};
-use crate::store::{rows, s};
+use crate::store::s;
 use crate::{Error, Result};
+use graphicle_store::lifecycle::{CacheReport, EmbeddedSources, EmbeddingTexts};
+use graphicle_store::{StoreError, StoreResult};
+use graphicle_store_sql::lifecycle as sql;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -77,53 +80,30 @@ impl Texts {
         repository: &str,
         scope: &Scope,
     ) -> Result<()> {
-        let mut starts: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
-        for row in rows(
-            db,
-            "SELECT identity FROM am_vectors WHERE repository_id=? AND identity NOT LIKE 'memory:%'",
-            [repository],
-        )? {
-            let identity = s(&row, "identity");
-            if scope.passage(identity)
-                && let Some((source, start)) = identity.rsplit_once(':')
+        let stored = sql::embedded_sources(db, repository, scope.inner()).map_err(failed)?;
+        self.stored(&stored)
+    }
+
+    /// Everything embedded of documents, as the store hands it over.
+    fn stored(&mut self, stored: &EmbeddedSources) -> Result<()> {
+        let mut starts: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+        for identity in &stored.vectors {
+            if let Some((source, start)) = identity.rsplit_once(':')
                 && let Ok(start) = start.parse()
             {
-                starts.entry(source.to_string()).or_default().insert(start);
+                starts.entry(source).or_default().insert(start);
             }
         }
-        for table in [
-            "am_connector_docs",
-            "am_connector_versions",
-            "am_connector_stage",
-        ] {
-            for row in rows(
-                db,
-                &format!("SELECT id,content,metadata FROM {table} WHERE connector_id=?"),
-                [scope.connector_id()],
-            )? {
-                let id = s(&row, "id");
-                if !scope.document(id) {
-                    continue;
-                }
-                let metadata: Value =
-                    serde_json::from_str(s(&row, "metadata")).unwrap_or(Value::Null);
-                let source = crate::invalidation::connector_document_id(scope.connector_id(), id);
-                self.document(
-                    s(&metadata, "title"),
-                    s(&row, "content"),
-                    starts.get(&source),
-                )?;
-            }
+        for document in &stored.documents {
+            let metadata: Value = serde_json::from_str(&document.metadata).unwrap_or(Value::Null);
+            self.document(
+                s(&metadata, "title"),
+                &document.content,
+                starts.get(document.source.as_str()),
+            )?;
         }
-        for row in rows(
-            db,
-            "SELECT source_id,notes FROM am_observer_notes WHERE repository_id=?",
-            [repository],
-        )? {
-            if !scope.source(s(&row, "source_id")) {
-                continue;
-            }
-            let notes: Vec<Value> = serde_json::from_str(s(&row, "notes")).unwrap_or_default();
+        for notes in &stored.notes {
+            let notes: Vec<Value> = serde_json::from_str(notes).unwrap_or_default();
             for note in &notes {
                 let text = crate::observer::keyed_text(note);
                 self.0.insert(embedding_cache::text_key(&text));
@@ -149,31 +129,28 @@ impl Texts {
         for file in crate::memory::repository_documents(db, repository, true)? {
             self.document(s(&file, "title"), s(&file, "content"), None)?;
         }
-        for row in rows(
-            db,
-            "SELECT id FROM repo_memories WHERE repository_id=?",
-            [identifier],
-        )? {
-            self.memory(db, s(&row, "id"))?;
+        for memory in sql::memory_ids(db, identifier).map_err(failed)? {
+            self.memory(db, &memory)?;
         }
         Ok(())
     }
 
     /// Every revision of one memory.
     pub(crate) fn memory(&mut self, db: &Connection, memory: &str) -> Result<()> {
-        for row in rows(
-            db,
-            "SELECT data FROM repo_memory_revisions WHERE memory_id=?",
-            [memory],
-        )? {
-            let revision: Value = serde_json::from_str(s(&row, "data")).unwrap_or(Value::Null);
-            self.passage(
-                s(&revision, "title"),
-                s(&revision, "body"),
-                &Secrets::default(),
-            );
+        for revision in sql::memory_revisions(db, memory).map_err(failed)? {
+            self.revision(&revision);
         }
         Ok(())
+    }
+
+    /// One revision of a memory, as stored.
+    fn revision(&mut self, data: &str) {
+        let revision: Value = serde_json::from_str(data).unwrap_or(Value::Null);
+        self.passage(
+            s(&revision, "title"),
+            s(&revision, "body"),
+            &Secrets::default(),
+        );
     }
 
     /// Remove the texts from the cache this process names. The cache is its
@@ -185,13 +162,55 @@ impl Texts {
     /// the entries that went: other workspaces share the file, and the number
     /// would tell whether one of them had embedded the same text.
     pub(crate) fn remove(&self) -> Result<Value> {
+        let texts = self.clean()?;
+        Ok(json!({"texts":texts,"cleaned":true}))
+    }
+
+    /// Remove the texts from the cache; how many texts were asked for.
+    fn clean(&self) -> Result<usize> {
         embedding_cache::forget_texts(&self.0)?;
-        Ok(json!({"texts":self.0.len(),"cleaned":true}))
+        Ok(self.0.len())
     }
 }
 
-/// What a receipt says of the cache: that it was cleaned of the texts, or
-/// that this process was given none.
-pub(crate) fn report(texts: Option<&Texts>) -> Result<Value> {
-    texts.map_or_else(|| Ok(json!("not_configured")), Texts::remove)
+/// The cache of a deletion in the store's terms: told what goes, before it
+/// goes, by the backend; nothing to do when this process has no cache.
+pub(crate) struct Cleaner(Option<Texts>);
+
+impl Cleaner {
+    pub(crate) fn when_cached() -> Self {
+        Self(Texts::when_cached())
+    }
+}
+
+fn invalid(error: Error) -> StoreError {
+    StoreError::Invalid(error.message)
+}
+
+impl EmbeddingTexts for Cleaner {
+    fn sources(&mut self, stored: &EmbeddedSources) -> StoreResult<()> {
+        match &mut self.0 {
+            Some(texts) => texts.stored(stored).map_err(invalid),
+            None => Ok(()),
+        }
+    }
+
+    fn memory(&mut self, revisions: &[String]) -> StoreResult<()> {
+        if let Some(texts) = &mut self.0 {
+            for revision in revisions {
+                texts.revision(revision);
+            }
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self) -> StoreResult<CacheReport> {
+        match &self.0 {
+            Some(texts) => texts
+                .clean()
+                .map(|texts| CacheReport::Cleaned { texts })
+                .map_err(invalid),
+            None => Ok(CacheReport::NotConfigured),
+        }
+    }
 }

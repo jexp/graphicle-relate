@@ -1693,38 +1693,33 @@ pub fn search(run: &Run<'_>, query: &Query, top: usize) -> Result<Found> {
     let id = run.project.as_str();
     // The project's query file, written once for this build when missing
     // (as `pack` does), so that the graph can be read.
-    let state = run
-        .store
-        .authorized_read(workspace, token, "read", |db, p| {
+    let state = run.store.read_as(
+        &crate::store::read_scope(workspace, token, "read"),
+        |db, p| {
             crate::store::repo(db, p, id)?;
             let episode = crate::graph_projection::current_episode(db, id)?;
             Ok(crate::query_graph::query_file_state(db, id, &episode))
-        })?;
+        },
+    )?;
     if state["state"] == "missing" {
-        let _ = run
-            .store
-            .authorized_read(workspace, token, "read", |db, p| {
+        let _ = run.store.read_as(
+            &crate::store::read_scope(workspace, token, "read"),
+            |db, p| {
                 crate::store::repo(db, p, id)?;
                 crate::query_graph::ensure(db, id, true)
-            });
+            },
+        );
     }
     let mut lookup = Lookup::new(query);
-    run.store
-        .authorized_read(workspace, token, "read", |db, p| {
+    run.store.read_as(
+        &crate::store::read_scope(workspace, token, "read"),
+        |db, p| {
             crate::store::repo(db, p, id)?;
-            let mut paths = HashSet::new();
-            let mut heads: Vec<(String, String)> = Vec::new();
-            let mut statement =
-                db.prepare("SELECT path,sha256 FROM repo_heads WHERE repository_id=?1")?;
-            let mut rows = statement.query([id])?;
-            while let Some(row) = rows.next()? {
-                let path: String = row.get(0)?;
-                let sha: String = row.get(1)?;
-                paths.insert(path.clone());
-                heads.push((path, sha));
-            }
-            drop(rows);
-            drop(statement);
+            let heads: Vec<(String, String)> = graphicle_store_sql::sync::heads(db, id)?
+                .into_iter()
+                .map(|head| (head.path, head.sha256))
+                .collect();
+            let paths: HashSet<String> = heads.iter().map(|(path, _)| path.clone()).collect();
             const BLOB_BATCH: usize = 256;
             for chunk in heads.chunks(BLOB_BATCH) {
                 let shas: Vec<&str> = chunk.iter().map(|(_, sha)| sha.as_str()).collect();
@@ -1818,7 +1813,8 @@ pub fn search(run: &Run<'_>, query: &Query, top: usize) -> Result<Found> {
                 paths,
                 seconds: round3(started.elapsed().as_secs_f64()),
             })
-        })
+        },
+    )
 }
 
 // ---------------------------------------------------------------- calls

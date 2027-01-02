@@ -21,10 +21,11 @@
 //! its own turns, so a fork captured later is stored without them
 //! ([`blocked`]).
 use crate::capture::{Client, find_connector, session_marker, valid_session_id};
-use crate::db::{Connection, params};
+use crate::db::Connection;
 use crate::deletion::{self, Scope};
-use crate::store::{Principal, Store, repo, rows, s};
+use crate::store::{Principal, Store, repo, s};
 use crate::{Error, Result};
+use graphicle_store_sql::lifecycle as sql;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -130,21 +131,13 @@ pub(crate) fn blocked(db: &Connection, connector: &str, document: &Value) -> Res
 fn turns(db: &Connection, connector: &str, client: Client) -> Result<BTreeMap<String, Vec<Turn>>> {
     let prefix = format!("{}:", client.as_str());
     let mut stored: HashMap<String, Time> = HashMap::new();
-    for row in rows(
-        db,
-        "SELECT id,min(created_at) AS first FROM am_connector_versions WHERE connector_id=? GROUP BY id",
-        [connector],
-    )? {
-        if let Some(first) = time(s(&row, "first")) {
-            stored.insert(s(&row, "id").to_string(), first);
+    for (id, first) in sql::first_stored(db, connector).map_err(deletion::failed)? {
+        if let Some(first) = time(&first) {
+            stored.insert(id, first);
         }
     }
     let mut out: BTreeMap<String, Vec<Turn>> = BTreeMap::new();
-    for row in rows(
-        db,
-        "SELECT id,sha256,octet_length(content) AS bytes,substr(content,1,400) AS head,metadata FROM am_connector_docs WHERE connector_id=?1 AND substr(id,1,length(?2))=?2 ORDER BY id",
-        params![connector, prefix],
-    )? {
+    for row in sql::documents_with_prefix(db, connector, &prefix).map_err(deletion::failed)? {
         let id = s(&row, "id").to_string();
         let Some((session, _)) = id[prefix.len()..].rsplit_once(':') else {
             continue;
@@ -452,7 +445,7 @@ pub(crate) fn forget(store: &Store, workspace: &str, token: &str, args: &Value) 
             db,
             p,
             &repository,
-            s(&connector, "id"),
+            &connector.id,
             client,
             session,
             include_unproven,
@@ -498,14 +491,7 @@ fn forget_in(
         .map(|turn| turn.id.clone())
         .collect();
     let prefix = format!("{}:{session}:", client.as_str());
-    for sql in [
-        "SELECT DISTINCT id FROM am_connector_versions WHERE connector_id=?1 AND substr(id,1,length(?2))=?2",
-        "SELECT DISTINCT id FROM am_connector_stage WHERE connector_id=?1 AND substr(id,1,length(?2))=?2",
-    ] {
-        for row in rows(db, sql, params![connector, prefix])? {
-            ids.insert(s(&row, "id").to_string());
-        }
-    }
+    ids.extend(sql::stored_ids_with_prefix(db, connector, &prefix).map_err(deletion::failed)?);
     let forks: BTreeSet<&str> = reach
         .copies
         .iter()

@@ -1,12 +1,23 @@
 //! Read-only source adapters with resumable staging and atomic activation.
-use crate::db::{Connection, params};
+use crate::db::Connection;
 use crate::{Error, Result, digest, id, integer, now, string};
 use crate::{
     jobs::{self, Job, Worker},
     memory, model,
-    store::{self, Store, decode, one, repo, rows, s},
+    store::{self, Store, decode, repo, s},
 };
 use axum::http::StatusCode;
+use graphicle_store::{Budget, Page, connectors::ConnectorStore, jobs::JobQueue};
+use graphicle_store_sql::connectors::{
+    Original, SqlConnectors, activate_scan, active_connector, add_connector, any_connector,
+    capture_connector, connector_generation, connector_holds_document, connector_state,
+    credential_is_active, due_connectors, enqueue_connector_job, expire_sync, forget_model_cache,
+    jsonl_connector, jsonl_namesakes, keep_original as keep_original_in, latest_connector_job,
+    list_connectors, mark_document_absent, oauth_account_is_active, original_bytes,
+    original_is_kept, permission_summary, present_document_ids, present_document_sha256,
+    reconfigure, remote_connector, secret_exists, set_config, stage_document, staged_bytes_except,
+    staged_document_bytes, staged_rows, unfinished_job_count,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -111,16 +122,11 @@ fn validate_acl(db: &Connection, workspace: &str, acl: &Value) -> Result<()> {
         return Err(Error::bad("Too many source readers"));
     }
     for id in ids {
-        if one(
+        if !credential_is_active(
             db,
-            "SELECT id FROM credentials WHERE workspace_id=? AND id=? AND revoked_at IS NULL",
-            params![
-                workspace,
-                id.as_str().ok_or_else(|| Error::bad("Invalid reader ID"))?
-            ],
-        )?
-        .is_none()
-        {
+            workspace,
+            id.as_str().ok_or_else(|| Error::bad("Invalid reader ID"))?,
+        )? {
             return Err(Error::bad(
                 "Source reader is not an active workspace credential",
             ));
@@ -285,19 +291,22 @@ fn validate_config(kind: &str, config: &Value) -> Result<()> {
     Ok(())
 }
 impl Store {
+    pub(crate) fn connectors(&self) -> SqlConnectors {
+        SqlConnectors::new(self.pool.clone())
+    }
     pub fn schedule_connectors(&self) -> Result<usize> {
         // Extension work first (for example provider-permission refreshes).
         let scheduled = crate::extension::installed().schedule(self)?;
         let provider_sync = provider_permission_sync();
         self.transaction(|db| {
             let mut count=scheduled;
-            for mut connector in rows(db,"SELECT c.*,w.capability_hash FROM am_connectors c JOIN repo_projects p ON p.id=c.repository_id JOIN workspaces w ON w.id=p.workspace_id WHERE c.state='active' AND c.kind!='jsonl'",[])? {
+            for mut connector in due_connectors(db)? {
                 decode(&mut connector,"config")?;
                 let interval=connector["config"]["sync_every_seconds"].as_i64().unwrap_or(0);
                 if interval<300 {continue;}
                 // Without provider-permission sync such a connector cannot sync here.
                 if connector["config"]["permission_mode"]=="provider" && !provider_sync {continue;}
-                let recent=one(db,"SELECT state,updated_at,result FROM am_jobs WHERE repository_id=? AND kind='connector' AND json_extract(payload,'$.connector_id')=? ORDER BY created_at DESC LIMIT 1",params![s(&connector,"repository_id"),s(&connector,"id")])?;
+                let recent=latest_connector_job(db,s(&connector,"repository_id"),s(&connector,"id"))?;
                 let waiting=connector["cursor"].as_str().is_some_and(|s|s!="null");
                 if let Some(recent)=&recent {
                     if ["queued","running","retry"].contains(&s(recent,"state")){continue;}
@@ -311,25 +320,24 @@ impl Store {
                     }
                 }
                 if !waiting && connector["last_sync"].as_str().and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok()).is_some_and(|t|chrono::Utc::now().signed_duration_since(t).num_seconds()<interval){continue;}
-                let queued:i64=db.query_row("SELECT count(*) FROM am_jobs WHERE repository_id=? AND state IN ('queued','retry','running')",[s(&connector,"repository_id")],|r|r.get(0))?;
+                let queued=unfinished_job_count(db,s(&connector,"repository_id"))?;
                 if queued>=100 {continue;}
                 let payload=json!({"kind":"connector","repository_id":connector["repository_id"],"connector_id":connector["id"],"max_requests":64,"max_calls":0,"max_input_tokens":0,"max_output_tokens":0,"scheduled":true,"interval_seconds":interval});
                 let input=digest(&json!({"payload":payload,"generation":connector["generation"],"cursor":connector["cursor"],"slot":chrono::Utc::now().timestamp()/60}));
                 let stamp=now();
-                count+=db.execute("INSERT INTO am_jobs(id,repository_id,kind,input_hash,payload,principal_hash,state,max_attempts,not_before,created_at,updated_at) VALUES(?,?,'connector',?,?,?,'queued',1,?,?,?) ON CONFLICT DO NOTHING",params![id(),s(&connector,"repository_id"),input,payload.to_string(),s(&connector,"capability_hash"),stamp,stamp,stamp])?;
+                count+=enqueue_connector_job(db,&id(),s(&connector,"repository_id"),&input,&payload.to_string(),s(&connector,"capability_hash"),&stamp)?;
             }
             Ok(count)
         })
     }
     pub fn connector_schedule(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace,token,"admin",|db,p| {
+        self.write_as(&crate::store::read_scope(workspace, token, "admin"), |db,p| {
             repo(db,p,string(args,"repository_id",100)?)?;
-            let mut connector=one(db,"SELECT * FROM am_connectors WHERE repository_id=? AND id=? AND kind!='jsonl'",params![s(args,"repository_id"),string(args,"connector_id",100)?])?.ok_or_else(||Error::bad("Remote connector unavailable"))?;
+            let mut connector=remote_connector(db,s(args,"repository_id"),string(args,"connector_id",100)?)?.ok_or_else(||Error::bad("Remote connector unavailable"))?;
             decode(&mut connector,"config")?;
             connector["config"]["sync_every_seconds"]=json!(integer(args,"sync_every_seconds",0,604800)?);
             validate_config(s(&connector,"kind"),&connector["config"])?;
-            db.execute("UPDATE am_connectors SET config=?,cursor=NULL,generation=generation+1 WHERE id=?",params![connector["config"].to_string(),s(&connector,"id")])?;
-            db.execute("DELETE FROM am_connector_stage WHERE connector_id=?",[s(&connector,"id")])?;
+            reconfigure(db,s(&connector,"id"),&connector["config"].to_string(),None)?;
             Ok(json!({"scheduled":connector["config"]["sync_every_seconds"]!=0,"sync_every_seconds":connector["config"]["sync_every_seconds"],"automatic_model_calls":connector["config"].get("observe").is_some()}))
         })
     }
@@ -337,9 +345,9 @@ impl Store {
     /// automatic observation policy; see `auto_observe`. The connector's
     /// sources and generation are unchanged.
     pub fn connector_observe(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace,token,"admin",|db,p| {
+        self.write_as(&crate::store::read_scope(workspace, token, "admin"), |db,p| {
             repo(db,p,string(args,"repository_id",100)?)?;
-            let mut connector=one(db,"SELECT * FROM am_connectors WHERE repository_id=? AND id=? AND state='active'",params![s(args,"repository_id"),string(args,"connector_id",100)?])?.ok_or_else(||Error::bad("Connector unavailable"))?;
+            let mut connector=active_connector(db,s(args,"repository_id"),string(args,"connector_id",100)?)?.ok_or_else(||Error::bad("Connector unavailable"))?;
             decode(&mut connector,"config")?;
             match args.get("observe") {
                 Some(Value::Null) => {connector["config"].as_object_mut().map(|c|c.remove("observe"));}
@@ -347,7 +355,7 @@ impl Store {
                 None => return Err(Error::bad("Give an observe policy, or null to clear it")),
             }
             validate_config(s(&connector,"kind"),&connector["config"])?;
-            db.execute("UPDATE am_connectors SET config=? WHERE id=?",params![connector["config"].to_string(),s(&connector,"id")])?;
+            set_config(db,s(&connector,"id"),&connector["config"].to_string())?;
             let policy=connector["config"].get("observe").cloned();
             Ok(json!({"connector_id":connector["id"],"automatic_model_calls":policy.is_some(),"observe":policy}))
         })
@@ -358,38 +366,77 @@ impl Store {
     /// Its sharing policy and state stay as they are: `config` applies only to
     /// a source this call creates.
     pub fn connector_add(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace,token,"admin",|db,p| {
+        self.write_as(&crate::store::read_scope(workspace, token, "admin"), |db,p| {
             let repository=repo(db,p,string(args,"repository_id",100)?)?;let kind=string(args,"kind",30)?;let name=string(args,"name",150)?;
             let credential=args["credential_ref"].as_str().or(args["credential_env"].as_str());
             if kind!="jsonl" && credential.is_none(){return Err(Error::bad("Connect an account or choose a saved source credential"));}
             if credential.is_some_and(|v|v.is_empty() || v.len()>100 || !v.bytes().all(|b|b.is_ascii_alphanumeric() || b"_:-".contains(&b))) {return Err(Error::bad("Invalid credential reference"));}
-            if let Some(reference)=credential.filter(|v|v.starts_with("secret:"))&& one(db,"SELECT id FROM am_secrets WHERE workspace_id=? AND id=?",params![workspace,&reference[7..]])?.is_none(){return Err(Error::denied());}
-            if let Some(reference)=credential.filter(|v|v.starts_with("oauth:")) {let provider=identity_provider(kind);if one(db,"SELECT id FROM am_oauth_accounts WHERE workspace_id=? AND id=? AND provider=? AND state='active'",params![workspace,&reference[6..],provider])?.is_none(){return Err(Error::denied());}}
+            if let Some(reference)=credential.filter(|v|v.starts_with("secret:"))&& !secret_exists(db,workspace,&reference[7..])?{return Err(Error::denied());}
+            if let Some(reference)=credential.filter(|v|v.starts_with("oauth:")) {let provider=identity_provider(kind);if !oauth_account_is_active(db,workspace,&reference[6..],provider)?{return Err(Error::denied());}}
             let config=args["config"].clone();validate_config(kind,&config)?;validate_acl(db,workspace,&config["acl"])?;
             if args["reuse"]==true {
                 if kind!="jsonl" {return Err(Error::bad("Only a JSONL source can be reused by name"));}
-                if let Some(row)=one(db,"SELECT id,state FROM am_connectors WHERE repository_id=? AND kind='jsonl' AND name=? ORDER BY created_at,id LIMIT 1",params![s(&repository,"id"),name])? {
+                if let Some(row)=capture_connector(db,s(&repository,"id"),name)? {
                     return Ok(json!({"id":row["id"],"name":name,"kind":kind,"state":row["state"],"sharing":"explicit_workspace_policy","provider_permissions_synced":false,"reused":true}));
                 }
             }
-            let identifier=id();db.execute("INSERT INTO am_connectors(id,repository_id,name,kind,config,credential_env,state,created_at) VALUES(?,?,?,?,?,?,'active',?)",params![identifier,s(&repository,"id"),name,kind,config.to_string(),credential,now()])?;
+            let identifier=id();add_connector(db,&identifier,s(&repository,"id"),name,kind,&config.to_string(),credential,&now())?;
             Ok(json!({"id":identifier,"name":name,"kind":kind,"state":"active","sharing":"explicit_workspace_policy","provider_permissions_synced":false}))
         })
     }
     pub fn connector_list(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized_read(workspace,token,"admin",|db,p| {
-            let repository=repo(db,p,string(args,"repository_id",100)?)?;let mut values=rows(db,"SELECT id,name,kind,state,config,cursor,generation,last_sync,error FROM am_connectors WHERE repository_id=? ORDER BY name,created_at,id",[s(&repository,"id")])?;
-            for value in &mut values {decode(value,"config")?;let cursor:Value=value["cursor"].as_str().map(serde_json::from_str).transpose()?.unwrap_or(Value::Null);value["pending_scan"]=json!(!cursor.is_null());
-                if value["error"].is_null() {value["error"]=cursor.get("error").cloned().unwrap_or(Value::Null);value["retry_at"]=cursor.get("retry_at").cloned().unwrap_or(Value::Null);}
-                value["cursor"]=cursor.get("index").cloned().unwrap_or(Value::Null);
-                let max_age=value["config"]["max_age_seconds"].as_i64().unwrap_or(86400).max(60);
-                value["source_snapshot_expired"]=json!(value["kind"]!="jsonl" && value["last_sync"].as_str().and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok()).is_none_or(|t|chrono::Utc::now().signed_duration_since(t).num_seconds()>max_age));
-                let max_permission_age=value["config"]["permission_max_age_seconds"].as_i64().unwrap_or(300);
-                let mut permissions=one(db,"SELECT count(*) AS sources,coalesce(sum(CASE WHEN p.complete=1 AND p.generation=d.generation THEN 1 ELSE 0 END),0) AS checked,min(p.checked_at) AS oldest_check FROM am_connector_docs d LEFT JOIN am_source_permissions p ON p.connector_id=d.connector_id AND p.source_id=d.id WHERE d.connector_id=? AND d.present=1",[s(value,"id")])?.unwrap_or_default();
-                let fresh=permissions["oldest_check"].as_str().and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok()).is_some_and(|t|chrono::Utc::now().signed_duration_since(t).num_seconds()<=max_permission_age);
-                value["provider_permissions_synced"]=json!(value["config"]["permission_mode"]=="provider" && permissions["sources"].as_i64().unwrap_or(0)>0 && permissions["checked"]==permissions["sources"] && fresh);
-                permissions["max_age_seconds"]=json!(max_permission_age);value["permissions"]=permissions;
-                if value["config"]["permission_mode"]=="provider" && !provider_permission_sync() {value["provider_permissions_unavailable"]=json!(PROVIDER_SYNC_UNAVAILABLE);}
+        self.authorized_read(workspace, token, "admin", |db, p| {
+            let repository = repo(db, p, string(args, "repository_id", 100)?)?;
+            let mut values = list_connectors(db, s(&repository, "id"))?;
+            for value in &mut values {
+                decode(value, "config")?;
+                let cursor: Value = value["cursor"]
+                    .as_str()
+                    .map(serde_json::from_str)
+                    .transpose()?
+                    .unwrap_or(Value::Null);
+                value["pending_scan"] = json!(!cursor.is_null());
+                if value["error"].is_null() {
+                    value["error"] = cursor.get("error").cloned().unwrap_or(Value::Null);
+                    value["retry_at"] = cursor.get("retry_at").cloned().unwrap_or(Value::Null);
+                }
+                value["cursor"] = cursor.get("index").cloned().unwrap_or(Value::Null);
+                let max_age = value["config"]["max_age_seconds"]
+                    .as_i64()
+                    .unwrap_or(86400)
+                    .max(60);
+                value["source_snapshot_expired"] = json!(
+                    value["kind"] != "jsonl"
+                        && value["last_sync"]
+                            .as_str()
+                            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+                            .is_none_or(|t| chrono::Utc::now()
+                                .signed_duration_since(t)
+                                .num_seconds()
+                                > max_age)
+                );
+                let max_permission_age = value["config"]["permission_max_age_seconds"]
+                    .as_i64()
+                    .unwrap_or(300);
+                let mut permissions = permission_summary(db, s(value, "id"))?;
+                let fresh = permissions["oldest_check"]
+                    .as_str()
+                    .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+                    .is_some_and(|t| {
+                        chrono::Utc::now().signed_duration_since(t).num_seconds()
+                            <= max_permission_age
+                    });
+                value["provider_permissions_synced"] = json!(
+                    value["config"]["permission_mode"] == "provider"
+                        && permissions["sources"].as_i64().unwrap_or(0) > 0
+                        && permissions["checked"] == permissions["sources"]
+                        && fresh
+                );
+                permissions["max_age_seconds"] = json!(max_permission_age);
+                value["permissions"] = permissions;
+                if value["config"]["permission_mode"] == "provider" && !provider_permission_sync() {
+                    value["provider_permissions_unavailable"] = json!(PROVIDER_SYNC_UNAVAILABLE);
+                }
             }
             Ok(json!({"connectors":values}))
         })
@@ -399,86 +446,85 @@ impl Store {
     /// contents are returned only to the owner, because a document's sharing
     /// can widen after an earlier version was written.
     pub fn document_versions(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized_read(workspace, token, "read", |db, p| {
+        let connector = string(args, "connector_id", 100)?;
+        let document = string(args, "document_id", 500)?;
+        let source = crate::invalidation::connector_document_id(connector, document);
+        let (repository, owner) = self.authorized_read(workspace, token, "read", |db, p| {
             let repository = repo(db, p, string(args, "repository_id", 100)?)?;
-            let connector = string(args, "connector_id", 100)?;
-            let document = string(args, "document_id", 500)?;
-            let source = crate::invalidation::connector_document_id(connector, document);
             if crate::memory::document(db, &repository, p, &source)?.is_none() {
                 return Err(Error::bad("Document unavailable"));
             }
-            let content = p.role == "owner" && args["include_content"] == true;
-            let mut versions = Vec::new();
-            for mut row in rows(
-                db,
-                "SELECT sha256,content,metadata,created_at FROM am_connector_versions WHERE connector_id=? AND id=? ORDER BY created_at,sha256",
-                params![connector, document],
-            )? {
-                decode(&mut row, "metadata")?;
-                let mut version = json!({"sha256":row["sha256"],"created_at":row["created_at"],
-                    "title":row["metadata"]["title"],"bytes":s(&row, "content").len()});
-                if content {
-                    version["content"] = row["content"].clone();
-                }
-                versions.push(version);
-            }
-            Ok(json!({"source_id":source,"versions":versions,"content_included":content}))
-        })
-    }
-    pub fn connector_sharing(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace, token, "admin", |db, p| {
-            repo(db, p, string(args, "repository_id", 100)?)?;
-            validate_acl(db, workspace, &args["acl"])?;
-            let mut connector = one(
-                db,
-                "SELECT * FROM am_connectors WHERE repository_id=? AND id=?",
-                params![s(args, "repository_id"), string(args, "connector_id", 100)?],
-            )?
-            .ok_or_else(|| Error::bad("Connector unavailable"))?;
-            decode(&mut connector, "config")?;
-            connector["config"]["acl"] = args["acl"].clone();
-            db.execute(
-                "UPDATE am_connectors SET config=?,cursor=NULL,generation=generation+1 WHERE id=?",
-                params![connector["config"].to_string(), s(&connector, "id")],
-            )?;
-            db.execute(
-                "UPDATE am_connector_docs SET acl=? WHERE connector_id=?",
-                params![args["acl"].to_string(), s(&connector, "id")],
-            )?;
-            db.execute(
-                "DELETE FROM am_connector_stage WHERE connector_id=?",
-                [s(&connector, "id")],
-            )?;
-            // Cached model input and output may include now-private data.
-            db.execute(
-                "DELETE FROM am_model_cache WHERE repository_id=?",
-                [s(args, "repository_id")],
-            )?;
-            store::invalidate(db, s(args, "repository_id"))?;
-            let sources: Vec<String> = rows(
-                db,
-                "SELECT id FROM am_connector_docs WHERE connector_id=? AND present=1",
-                [s(&connector, "id")],
-            )?
+            Ok((s(&repository, "id").to_string(), p.role == "owner"))
+        })?;
+        let content = owner && args["include_content"] == true;
+        let stored = self.connectors().versions(
+            &crate::graph_projection::scope(workspace, &repository),
+            connector,
+            document,
+            &Page {
+                after: None,
+                limit: usize::MAX,
+            },
+            Budget {
+                max_rows: u32::MAX,
+                max_bytes: u64::MAX,
+            },
+        )?;
+        let versions: Vec<Value> = stored
+            .items
             .iter()
             .map(|row| {
-                crate::invalidation::connector_document_id(s(&connector, "id"), s(row, "id"))
+                let mut version = json!({"sha256":row.sha256,"created_at":row.created_at,
+                    "title":row.title,"bytes":row.content.len()});
+                if content {
+                    version["content"] = json!(row.content);
+                }
+                version
             })
             .collect();
-            crate::invalidation::permissions_changed(
-                db,
-                workspace,
-                None,
-                &sources,
-                "connector_acl_changed",
-            )?;
-            Ok(json!({"updated":true}))
-        })
+        Ok(json!({"source_id":source,"versions":versions,"content_included":content}))
+    }
+    pub fn connector_sharing(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
+        self.write_as(
+            &crate::store::read_scope(workspace, token, "admin"),
+            |db, p| {
+                repo(db, p, string(args, "repository_id", 100)?)?;
+                validate_acl(db, workspace, &args["acl"])?;
+                let mut connector = any_connector(
+                    db,
+                    s(args, "repository_id"),
+                    string(args, "connector_id", 100)?,
+                )?
+                .ok_or_else(|| Error::bad("Connector unavailable"))?;
+                decode(&mut connector, "config")?;
+                connector["config"]["acl"] = args["acl"].clone();
+                reconfigure(
+                    db,
+                    s(&connector, "id"),
+                    &connector["config"].to_string(),
+                    Some(&args["acl"].to_string()),
+                )?;
+                forget_model_cache(db, s(args, "repository_id"))?;
+                store::invalidate(db, s(args, "repository_id"))?;
+                let sources: Vec<String> = present_document_ids(db, s(&connector, "id"))?
+                    .iter()
+                    .map(|row| crate::invalidation::connector_document_id(s(&connector, "id"), row))
+                    .collect();
+                crate::invalidation::permissions_changed(
+                    db,
+                    workspace,
+                    None,
+                    &sources,
+                    "connector_acl_changed",
+                )?;
+                Ok(json!({"updated":true}))
+            },
+        )
     }
     pub fn import_documents(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace,token,"collect",|db,p| {
+        self.write_as(&crate::store::read_scope(workspace, token, "collect"), |db,p| {
             let repository=repo(db,p,string(args,"repository_id",100)?)?;
-            let mut connector=one(db,"SELECT * FROM am_connectors WHERE repository_id=? AND id=? AND kind='jsonl' AND state='active'",params![s(&repository,"id"),string(args,"connector_id",100)?])?.ok_or_else(||Error::bad("Create a JSONL source connector first"))?;
+            let mut connector=jsonl_connector(db,s(&repository,"id"),string(args,"connector_id",100)?)?.ok_or_else(||Error::bad("Create a JSONL source connector first"))?;
             decode(&mut connector,"config")?;
             if !memory::acl_allows(&connector["config"]["acl"],p){return Err(Error::denied());}
             let documents=args["documents"].as_array().filter(|v|v.len()<=5000).ok_or_else(||Error::bad("Expected at most 5,000 documents"))?;
@@ -492,8 +538,7 @@ impl Store {
                 // A caller that read a document and writes a changed copy names the text it
                 // read, so that it cannot undo a write that came between.
                 if let Some(expected)=doc["expected_sha256"].as_str() {
-                    let stored=one(db,"SELECT sha256 FROM am_connector_docs WHERE connector_id=? AND id=? AND present=1",params![s(&connector,"id"),document])?;
-                    if stored.is_none_or(|row|row["sha256"]!=expected){return Err(Error::conflict("Source changed; read it again"));}
+                    if present_document_sha256(db,s(&connector,"id"),document)?.is_none_or(|sha|sha!=expected){return Err(Error::conflict("Source changed; read it again"));}
                 }
                 stage(db,&connector,&scan,doc)?;
                 if index%ROOM_EVERY==ROOM_EVERY-1 {snapshot_room(db,&connector,&scan)?;}
@@ -501,7 +546,7 @@ impl Store {
             snapshot_room(db,&connector,&scan)?;
             let generation=activate(db,&connector,&scan,mode=="snapshot",&BTreeSet::new())?;
             let mut hidden=0;
-            if let Some(removed)=args["deleted_ids"].as_array(){for doc in removed {let doc=doc.as_str().ok_or_else(||Error::bad("Invalid deleted source ID"))?;hidden+=db.execute("UPDATE am_connector_docs SET present=0 WHERE connector_id=? AND id=?",params![s(&connector,"id"),doc])?;
+            if let Some(removed)=args["deleted_ids"].as_array(){for doc in removed {let doc=doc.as_str().ok_or_else(||Error::bad("Invalid deleted source ID"))?;hidden+=mark_document_absent(db,s(&connector,"id"),doc)?;
                 crate::invalidation::document_changed(db,workspace,&crate::invalidation::connector_document_id(s(&connector,"id"),doc),"connector_document_deleted")?;
                 crate::observer::forget_document(db,workspace,&crate::invalidation::connector_document_id(s(&connector,"id"),doc))?;}}
             crate::doc_links::after_sync(db,s(&repository,"id"),s(&connector,"id"),p)?;
@@ -514,16 +559,13 @@ impl Store {
 /// The other JSONL sources with the name of `connector` in its project.
 /// Sources of one name are one source to the callers that look it up by name
 /// (`reuse`).
-pub(crate) fn namesakes(db: &Connection, connector: &Value) -> Result<Vec<Value>> {
-    rows(
+pub(crate) fn namesakes(db: &Connection, connector: &Value) -> Result<Vec<String>> {
+    Ok(jsonl_namesakes(
         db,
-        "SELECT id FROM am_connectors WHERE repository_id=? AND kind='jsonl' AND name=? AND id!=?",
-        params![
-            s(connector, "repository_id"),
-            s(connector, "name"),
-            s(connector, "id")
-        ],
-    )
+        s(connector, "repository_id"),
+        s(connector, "name"),
+        s(connector, "id"),
+    )?)
 }
 /// Whether an incoming document of `connector` was forgotten and must not be
 /// stored again: in this source, or in one of its [`namesakes`] while this
@@ -531,7 +573,7 @@ pub(crate) fn namesakes(db: &Connection, connector: &Value) -> Result<Vec<Value>
 pub(crate) fn forgotten_here(
     db: &Connection,
     connector: &Value,
-    namesakes: &[Value],
+    namesakes: &[String],
     doc: &Value,
 ) -> Result<bool> {
     let own = s(connector, "id");
@@ -539,18 +581,11 @@ pub(crate) fn forgotten_here(
     if crate::deletion::forgotten_document(db, own, doc)? {
         return Ok(true);
     }
-    if namesakes.is_empty()
-        || one(
-            db,
-            "SELECT id FROM am_connector_docs WHERE connector_id=? AND id=?",
-            params![own, document],
-        )?
-        .is_some()
-    {
+    if namesakes.is_empty() || connector_holds_document(db, own, document)? {
         return Ok(false);
     }
     for other in namesakes {
-        if crate::deletion::forgotten(db, s(other, "id"), document)? {
+        if crate::deletion::forgotten(db, other, document)? {
             return Ok(true);
         }
     }
@@ -660,7 +695,6 @@ pub(crate) fn stage_with_bytes(
     doc: &Value,
     staged_bytes: Option<&mut usize>,
 ) -> Result<()> {
-    // A forgotten document stays forgotten, even if its provider still has it.
     if crate::deletion::forgotten_document(db, s(connector, "id"), doc)? {
         return Ok(());
     }
@@ -671,13 +705,13 @@ pub(crate) fn stage_with_bytes(
     } = prepare(doc)?;
     let cap = crate::limits::current().connector_snapshot_bytes;
     let previous_bytes = if staged_bytes.is_some() {
-        one(
+        usize::try_from(staged_document_bytes(
             db,
-            "SELECT octet_length(content) AS bytes FROM am_connector_stage WHERE connector_id=? AND scan_id=? AND id=?",
-            params![s(connector, "id"), scan, identifier],
-        )?
-        .and_then(|r| r["bytes"].as_u64())
-        .unwrap_or(0) as usize
+            s(connector, "id"),
+            scan,
+            identifier,
+        )?)
+        .unwrap_or(0)
     } else {
         0
     };
@@ -694,17 +728,15 @@ pub(crate) fn stage_with_bytes(
         }
     }
     let sha = graphicle_memory::text::sha256(content.as_bytes());
-    db.execute(
-        "INSERT INTO am_connector_stage VALUES(?,?,?,?,?,?,?) ON CONFLICT(connector_id,scan_id,id) DO UPDATE SET content=excluded.content,sha256=excluded.sha256,metadata=excluded.metadata,acl=excluded.acl",
-        params![
-            s(connector, "id"),
-            scan,
-            identifier,
-            content,
-            sha,
-            metadata.to_string(),
-            connector["config"]["acl"].to_string()
-        ],
+    stage_document(
+        db,
+        s(connector, "id"),
+        scan,
+        identifier,
+        content,
+        &sha,
+        &metadata.to_string(),
+        &connector["config"]["acl"].to_string(),
     )?;
     if let Some(total) = staged_bytes {
         *total = total
@@ -719,11 +751,7 @@ const ROOM_EVERY: usize = 64;
 /// Refuse a scan whose staged documents exceed the connector snapshot limit.
 /// What it has listed and not read yet (`scan::shelf`) is not part of them.
 pub(crate) fn snapshot_room(db: &Connection, connector: &Value, scan: &str) -> Result<()> {
-    let bytes: i64 = db.query_row(
-        "SELECT coalesce(sum(octet_length(content)),0) FROM am_connector_stage WHERE connector_id=? AND scan_id!=?",
-        params![s(connector, "id"), scan::shelf(scan)],
-        |r| r.get(0),
-    )?;
+    let bytes = staged_bytes_except(db, s(connector, "id"), &scan::shelf(scan))?;
     // Earlier builds: 64 MiB.
     let cap = crate::limits::current().connector_snapshot_bytes;
     if usize::try_from(bytes).unwrap_or(usize::MAX) > cap {
@@ -747,88 +775,64 @@ pub(crate) fn activate(
 ) -> Result<i64> {
     let identifier = s(connector, "id");
     let generation = connector["generation"].as_i64().unwrap_or(0) + 1;
-    let current: i64 = db.query_row(
-        "SELECT generation FROM am_connectors WHERE id=?",
-        [identifier],
-        |r| r.get(0),
-    )?;
-    if current + 1 != generation {
+    if connector_generation(db, identifier)? + 1 != generation {
         return Err(Error::conflict("Another connector sync completed first"));
     }
     let workspace = crate::invalidation::workspace_of(db, s(connector, "repository_id"))?;
-    for row in rows(
-        db,
-        "SELECT * FROM am_connector_stage WHERE connector_id=? AND scan_id=?",
-        params![identifier, scan],
-    )? {
-        let mut previous = one(
-            db,
-            "SELECT sha256,metadata FROM am_connector_docs WHERE connector_id=? AND id=? AND present=1",
-            params![identifier, s(&row, "id")],
-        )?;
-        if let Some(previous) = &mut previous {
-            decode(previous, "metadata")?;
-        }
-        let metadata: Value = serde_json::from_str(s(&row, "metadata"))?;
+    let staged = staged_rows(db, identifier, scan)?;
+    let staged_ids: BTreeSet<&str> = staged.iter().map(|row| row.id.as_str()).collect();
+    let mut changed = Vec::new();
+    for row in &staged {
+        let metadata: Value = serde_json::from_str(&row.metadata)?;
+        let previous = match (&row.previous_sha256, &row.previous_metadata) {
+            (Some(sha256), Some(metadata)) => {
+                Some((sha256, serde_json::from_str::<Value>(metadata)?))
+            }
+            _ => None,
+        };
         // Date, title and provider permissions affect the source version even
         // when its text is unchanged. Ignore sync-only observed_at timestamps.
-        let unchanged = previous.as_ref().is_some_and(|previous| {
-            previous["sha256"] == row["sha256"]
+        let unchanged = previous.is_some_and(|(sha256, previous)| {
+            *sha256 == row.sha256
                 && ["title", "source_timestamp", "provider_permissions"]
                     .iter()
-                    .all(|key| previous["metadata"][key] == metadata[key])
+                    .all(|key| previous[key] == metadata[key])
         });
         if !unchanged {
-            crate::invalidation::document_changed(
-                db,
-                &workspace,
-                &crate::invalidation::connector_document_id(identifier, s(&row, "id")),
-                "connector_document_updated",
-            )?;
-            crate::observer::forget_document(
-                db,
-                &workspace,
-                &crate::invalidation::connector_document_id(identifier, s(&row, "id")),
-            )?;
+            changed.push(row.id.clone());
         }
-        db.execute(
-            "INSERT INTO am_connector_versions VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING",
-            params![
-                identifier,
-                s(&row, "id"),
-                s(&row, "sha256"),
-                s(&row, "content"),
-                s(&row, "metadata"),
-                now()
-            ],
-        )?;
-        db.execute("INSERT INTO am_connector_docs VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(connector_id,id) DO UPDATE SET content=excluded.content,sha256=excluded.sha256,metadata=excluded.metadata,acl=excluded.acl,present=1,generation=excluded.generation",params![identifier,s(&row,"id"),s(&row,"content"),s(&row,"sha256"),s(&row,"metadata"),s(&row,"acl"),generation])?;
     }
-    if full {
-        for row in rows(
+    let removed: Vec<String> = if full {
+        present_document_ids(db, identifier)?
+            .into_iter()
+            .filter(|document| !staged_ids.contains(document.as_str()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for document in changed {
+        let source = crate::invalidation::connector_document_id(identifier, &document);
+        crate::invalidation::document_changed(
             db,
-            "SELECT id FROM am_connector_docs WHERE connector_id=? AND generation!=? AND present=1",
-            params![identifier, generation],
-        )? {
-            if !kept.contains(s(&row, "id")) {
-                withdraw(
-                    db,
-                    &workspace,
-                    identifier,
-                    s(&row, "id"),
-                    "connector_document_removed",
-                )?;
-            }
-        }
+            &workspace,
+            &source,
+            "connector_document_updated",
+        )?;
+        crate::observer::forget_document(db, &workspace, &source)?;
     }
-    db.execute(
-        "UPDATE am_connectors SET cursor=NULL,last_sync=?,generation=?,error=NULL WHERE id=?",
-        params![now(), generation, identifier],
-    )?;
-    db.execute(
-        "DELETE FROM am_connector_stage WHERE connector_id=? AND scan_id IN (?,?)",
-        params![identifier, scan, scan::shelf(scan)],
-    )?;
+    for document in removed
+        .iter()
+        .filter(|document| !kept.contains(document.as_str()))
+    {
+        withdraw(
+            db,
+            &workspace,
+            identifier,
+            document,
+            "connector_document_removed",
+        )?;
+    }
+    activate_scan(db, identifier, scan, &scan::shelf(scan), generation, &now())?;
     forget_answers(db, s(connector, "repository_id"))?;
     Ok(generation)
 }
@@ -836,10 +840,7 @@ pub(crate) fn activate(
 /// Drop what was computed from a project's documents: cached model input and
 /// output may quote one that changed or that nobody may read any more.
 fn forget_answers(db: &Connection, repository: &str) -> Result<()> {
-    db.execute(
-        "DELETE FROM am_model_cache WHERE repository_id=?",
-        [repository],
-    )?;
+    forget_model_cache(db, repository)?;
     store::invalidate(db, repository)
 }
 
@@ -855,20 +856,14 @@ fn withdraw(
     let source = crate::invalidation::connector_document_id(connector, document);
     crate::invalidation::document_changed(db, workspace, &source, reason)?;
     crate::observer::forget_document(db, workspace, &source)?;
-    db.execute(
-        "UPDATE am_connector_docs SET present=0 WHERE connector_id=? AND id=?",
-        params![connector, document],
-    )?;
+    mark_document_absent(db, connector, document)?;
     Ok(())
 }
 
 /// Withhold every document of a connector until its next complete sync.
 fn withhold(worker: &Worker, job: &Job, connector: &Value) -> Result<()> {
     worker.store.transaction(|db| {
-        db.execute(
-            "UPDATE am_connectors SET last_sync=NULL WHERE id=?",
-            [s(connector, "id")],
-        )?;
+        expire_sync(db, s(connector, "id"))?;
         store::invalidate(db, &job.repository)
     })
 }
@@ -1117,9 +1112,7 @@ impl Remote<'_> {
             .last_renewed
             .is_none_or(|at| at.elapsed() >= RENEW_INTERVAL)
         {
-            jobs::guarded(&self.worker.store, self.job, |db, _, _| {
-                jobs::renew(db, self.job)
-            })?;
+            self.renew()?;
             self.last_renewed = Some(std::time::Instant::now());
         } else {
             jobs::active_lightweight(&self.worker.store, self.job)?;
@@ -1258,6 +1251,13 @@ impl Remote<'_> {
     pub async fn get(&mut self, path: &str, query: Vec<(String, String)>) -> Result<Value> {
         self.request(reqwest::Method::GET, path, &query, None).await
     }
+    fn renew(&self) -> Result<()> {
+        self.worker
+            .store
+            .job_queue()
+            .heartbeat(&self.job.id, jobs::leased_by(self.job))
+            .map_err(jobs::edge)
+    }
     /// One page of a list, and what its `Link` header says of the next:
     /// `None` without that header, `Some(None)` on the last page.
     async fn page(
@@ -1354,11 +1354,11 @@ pub fn notion_text(
 
 /// A bounded, read-only diagnostic. It never treats one account's access as team ACL proof.
 pub async fn probe(worker: &Worker, job: &Job) -> Result<Value> {
-    let mut connector = jobs::guarded(&worker.store, job, |db, _, _| {
-        one(
+    let mut connector = jobs::read(&worker.store, job, |db, _, _| {
+        active_connector(
             db,
-            "SELECT * FROM am_connectors WHERE repository_id=? AND id=? AND state='active'",
-            params![job.repository, string(&job.payload, "connector_id", 100)?],
+            &job.repository,
+            string(&job.payload, "connector_id", 100)?,
         )?
         .ok_or_else(|| Error::bad("Connector unavailable"))
     })?;
@@ -1507,7 +1507,7 @@ pub async fn probe(worker: &Worker, job: &Job) -> Result<Value> {
             None => unreachable!(),
         },
     };
-    jobs::guarded(&worker.store, job, |db, _, _| {
+    jobs::read(&worker.store, job, |db, _, _| {
         ensure_connector(db, &connector)
     })?;
     Ok(
@@ -1519,12 +1519,8 @@ pub async fn probe(worker: &Worker, job: &Job) -> Result<Value> {
 }
 
 pub fn ensure_connector(db: &Connection, connector: &Value) -> Result<()> {
-    let current = one(
-        db,
-        "SELECT generation,config,state FROM am_connectors WHERE id=?",
-        [s(connector, "id")],
-    )?
-    .ok_or_else(|| Error::conflict("Connector removed"))?;
+    let current = connector_state(db, s(connector, "id"))?
+        .ok_or_else(|| Error::conflict("Connector removed"))?;
     if current["state"] != "active"
         || current["generation"] != connector["generation"]
         || serde_json::from_str::<Value>(s(&current, "config"))? != connector["config"]
@@ -2354,20 +2350,10 @@ pub(crate) fn original_room(
     size: usize,
     cap: usize,
 ) -> Result<()> {
-    if one(
-        db,
-        "SELECT sha256 FROM am_original_documents WHERE repository_id=? AND source_id=? AND sha256=?",
-        params![repository, source, sha],
-    )?
-    .is_some()
-    {
+    if original_is_kept(db, repository, source, sha)? {
         return Ok(());
     }
-    let used: i64 = db.query_row(
-        "SELECT coalesce(sum(length(bytes)),0) FROM am_original_documents WHERE repository_id=?",
-        [repository],
-        |r| r.get(0),
-    )?;
+    let used = original_bytes(db, repository)?;
     if usize::try_from(used + size as i64).unwrap_or(usize::MAX) > cap {
         return Err(Error::bad(format!(
             "Original document storage exceeds {}; prune retained versions, or raise the limit with {}",
@@ -2389,7 +2375,7 @@ pub fn keep_original(
 ) -> Result<()> {
     let source = format!("connector:{}:{document}", s(remote.connector, "id"));
     // No room is about this document; any other failure here is the store's.
-    jobs::guarded(&remote.worker.store, remote.job, |db, _, _| {
+    jobs::write(&remote.worker.store, remote.job, |db, _, _| {
         ensure_connector(db, remote.connector)?;
         // Forgotten while it was fetched: its file is not kept either.
         if crate::deletion::forgotten(db, s(remote.connector, "id"), document)? {
@@ -2406,19 +2392,19 @@ pub fn keep_original(
         if room.is_err() {
             return Ok(room);
         }
-        db.execute(
-            "INSERT INTO am_original_documents VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
-            params![
-                remote.job.repository,
-                s(remote.connector, "id"),
-                source,
-                s(parsing, "original_sha256"),
+        keep_original_in(
+            db,
+            &Original {
+                repository: &remote.job.repository,
+                connector: s(remote.connector, "id"),
+                source: &source,
+                original_sha256: s(parsing, "original_sha256"),
                 name,
-                s(parsing, "parser"),
-                s(parsing, "text_sha256"),
+                parser: s(parsing, "parser"),
+                text_sha256: s(parsing, "text_sha256"),
                 bytes,
-                now()
-            ],
+                at: &now(),
+            },
         )?;
         Ok(Ok(()))
     })
@@ -2453,7 +2439,7 @@ async fn drive_document(
     stored: Option<&scan::Stored>,
 ) -> Result<Option<Value>> {
     let file_id = string(item, "id", 200)?;
-    let forgotten = jobs::guarded_read(&remote.worker.store, remote.job, |db, _, _| {
+    let forgotten = jobs::read(&remote.worker.store, remote.job, |db, _, _| {
         ensure_connector(db, remote.connector)?;
         crate::deletion::forgotten(db, s(remote.connector, "id"), file_id)
     })?;

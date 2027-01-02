@@ -1991,7 +1991,7 @@ pub(crate) fn dispatch(
         "work_state.read" => store.work_state_read(workspace, capability, args),
         "workflow.cancel" => store.cancel_job(workspace, capability, args),
         "workflow.retry" => store.retry_job(workspace, capability, args, &app.worker.config),
-        "observer.status" => store.authorized_read(workspace, capability, "read", |db, p| {
+        "observer.status" => store.read_as(&crate::store::read_scope(workspace, capability, "read"), |db, p| {
             let repo = crate::store::repo(db, p, crate::string(args, "repository_id", 100)?)?;
             let documents = crate::memory::documents(db, &repo, p)?;
             crate::observer::status(db, crate::store::s(&repo, "id"), &documents, args)
@@ -2009,7 +2009,7 @@ pub(crate) fn dispatch(
                 }
                 Some(profile.clone())
             };
-            store.authorized_read(workspace, capability, "read", |db, p| {
+            store.read_as(&crate::store::read_scope(workspace, capability, "read"), |db, p| {
                 let repo = crate::store::repo(db, p, crate::string(args, "repository_id", 100)?)?;
                 let documents = crate::memory::documents(db, &repo, p)?;
                 crate::observer::context_with(db, crate::store::s(&repo, "id"), &documents, args, embedding.as_ref())
@@ -2066,7 +2066,7 @@ pub(crate) fn dispatch(
         "project.list" => store.project_list(workspace, capability, args),
         "projection.status" => crate::projection::status(store,workspace,capability),
         "projection.retry" => crate::projection::retry(store,workspace,capability,args),
-        "workspace.members" => store.authorized_read(workspace,capability,"admin",|db,_|Ok(json!({"members":crate::store::rows(db,"SELECT id,label,role,created_at,expires_at,revoked_at FROM credentials WHERE workspace_id=? ORDER BY created_at",[workspace])?}))),
+        "workspace.members" => store.write_as(&crate::store::read_scope(workspace, capability, "admin"), |db,_|Ok(json!({"members":crate::store::rows(db,"SELECT id,label,role,created_at,expires_at,revoked_at FROM credentials WHERE workspace_id=? ORDER BY created_at",[workspace])?}))),
         "credential.list" => store.list_credentials(workspace, capability),
         "credential.remove" => store.remove_credential(workspace, capability, args),
         "oauth.configure" => crate::oauth::configure_with_hosted(
@@ -2797,15 +2797,8 @@ fn confined(what: &str) -> Error {
 pub const MANIFEST_FORMAT: &str = "graphicle.manifest.v1";
 
 /// The schema files compiled into this program, in the order a store
-/// applies them.
-const SCHEMA_FILES: [&str; 6] = [
-    include_str!("schema.sql"),
-    include_str!("workflow_schema.sql"),
-    include_str!("expansion_schema.sql"),
-    include_str!("projection_schema.sql"),
-    include_str!("temporal_schema.sql"),
-    include_str!("product_schema.sql"),
-];
+/// applies them (kept by the store engine, `graphicle_store_sql::schema`).
+use graphicle_store_sql::schema::FILES as SCHEMA_FILES;
 
 /// What one MCP server configuration serves, for a record a later run can
 /// be checked against (`graphicle mcp --manifest`): the program (version,
@@ -2833,7 +2826,7 @@ pub fn manifest(
             .as_ref()
             .and_then(|path| std::fs::read(path).ok())
             .map(|bytes| sha(&bytes));
-        let store = app.worker.store.authorized_read(workspace, capability, "read", |db, _| {
+        let store = app.worker.store.read_as(&crate::store::read_scope(workspace, capability, "read"), |db, _| {
             // Each table with its definition: SQLite's schema text, or on
             // PostgreSQL each table's columns and types.
             let sqlite = db.engine() == crate::db::Engine::Sqlite;
@@ -3005,14 +2998,13 @@ fn mcp_in_inner(
             // A check that only reads: a snapshot, so a connection's every
             // message does not wait for the write lock behind an indexing
             // job.
-            Some(repository) => {
-                app.worker
-                    .store
-                    .authorized_read(workspace, capability, "read", |db, p| {
-                        repo(db, p, repository)?;
-                        Ok(())
-                    })?
-            }
+            Some(repository) => app.worker.store.read_as(
+                &crate::store::read_scope(workspace, capability, "read"),
+                |db, p| {
+                    repo(db, p, repository)?;
+                    Ok(())
+                },
+            )?,
             None => {
                 app.worker.store.workspace(workspace, capability)?;
             }
@@ -3340,10 +3332,8 @@ fn mcp_in_inner(
                     if tool.repo_arg
                         && let Some(named) = args["repo"].as_str().filter(|r| !r.is_empty())
                     {
-                        let named = app.worker.store.authorized_read(
-                            workspace,
-                            capability,
-                            "read",
+                        let named = app.worker.store.read_as(
+                            &crate::store::read_scope(workspace, capability, "read"),
                             |db, p| crate::folders::named(db, p, named, app.mcp.cwd.as_deref()),
                         )?;
                         args["repository_id"] = json!(named);
@@ -3646,12 +3636,15 @@ fn mcp_freshness(
         .ok()
         .filter(|owner| owner.workspace == workspace)?;
     store
-        .authorized_read(workspace, token, "collect", |db, p| {
-            if !(p.permits("collect") || p.role == "owner") {
-                return Err(Error::denied());
-            }
-            repo(db, p, repository).map(|_| ())
-        })
+        .read_as(
+            &crate::store::read_scope(workspace, token, "collect"),
+            |db, p| {
+                if !(p.permits("collect") || p.role == "owner") {
+                    return Err(Error::denied());
+                }
+                repo(db, p, repository).map(|_| ())
+            },
+        )
         .ok()?;
     Some(crate::fresh::ensure(
         store,

@@ -12,10 +12,11 @@
 //! removes no record merely because it was made while the turns were visible,
 //! only what cites or names them; what an answer quoted without naming its
 //! source is reported by the receipt's text scan.
-use crate::db::{Connection, params};
+use crate::db::Connection;
 use crate::deletion::{self, Scope};
-use crate::store::{Principal, Store, repo, rows, s};
+use crate::store::{Principal, Store, repo};
 use crate::{Result, capture};
+use graphicle_store_sql::connectors::{self, StoredTurn};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,26 +25,6 @@ const EMPTY_PROMPT: &str = "user: ";
 /// In the capture policy of a turn this pass looked at and kept.
 const KEPT: &str = "private_prompt_kept";
 
-/// Turns that may need the pass: `(connector, repository, document,
-/// metadata)`, read by the head of their text only.
-fn candidates(db: &Connection, limit: usize) -> Result<Vec<Value>> {
-    if !crate::store::table_exists(db, "am_connector_docs")? {
-        return Ok(Vec::new());
-    }
-    rows(
-        db,
-        &format!(
-            "SELECT d.connector_id,c.repository_id,d.id,d.metadata FROM am_connector_docs d JOIN am_connectors c ON c.id=d.connector_id WHERE c.kind='jsonl' AND c.name=? AND (substr(d.content,1,7)=? OR d.content=?) AND d.metadata NOT LIKE ? ORDER BY d.connector_id,d.id LIMIT {limit}"
-        ),
-        params![
-            capture::CONNECTOR_NAME,
-            format!("{EMPTY_PROMPT}\n"),
-            EMPTY_PROMPT,
-            format!("%\"{KEPT}\"%")
-        ],
-    )
-}
-
 fn policy(metadata: &Value) -> &Value {
     &metadata["provider_metadata"]["capture_policy"]
 }
@@ -51,12 +32,8 @@ fn policy(metadata: &Value) -> &Value {
 /// The sources that memories a person decided about cite, in any revision.
 fn cited(db: &Connection, repository: &str) -> Result<BTreeSet<String>> {
     let mut out = BTreeSet::new();
-    for row in rows(
-        db,
-        "SELECT r.data FROM repo_memory_revisions r JOIN repo_memories m ON m.id=r.memory_id WHERE m.repository_id=? AND m.state IN ('reviewed','retired')",
-        [repository],
-    )? {
-        let mut revision: Value = serde_json::from_str(s(&row, "data"))?;
+    for data in connectors::decided_memory_revisions(db, repository)? {
+        let mut revision: Value = serde_json::from_str(&data)?;
         crate::store::decode(&mut revision, "data")?;
         for field in ["native_sources", "evidence_links"] {
             if let Some(sources) = revision["data"][field].as_object() {
@@ -67,8 +44,18 @@ fn cited(db: &Connection, repository: &str) -> Result<BTreeSet<String>> {
     Ok(out)
 }
 
+fn candidates(db: &Connection, limit: usize) -> Result<Vec<StoredTurn>> {
+    Ok(connectors::turns_with_empty_prompt(
+        db,
+        capture::CONNECTOR_NAME,
+        EMPTY_PROMPT,
+        KEPT,
+        limit,
+    )?)
+}
+
 /// Mark a kept turn, in its row only: its text and version stay.
-fn keep(db: &Connection, turn: &Value, mut metadata: Value) -> Result<()> {
+fn keep(db: &Connection, turn: &StoredTurn, mut metadata: Value) -> Result<()> {
     if !metadata.is_object() {
         metadata = json!({});
     }
@@ -79,10 +66,7 @@ fn keep(db: &Connection, turn: &Value, mut metadata: Value) -> Result<()> {
         metadata["provider_metadata"]["capture_policy"] = json!({});
     }
     metadata["provider_metadata"]["capture_policy"][KEPT] = json!(true);
-    db.execute(
-        "UPDATE am_connector_docs SET metadata=? WHERE connector_id=? AND id=?",
-        params![metadata.to_string(), s(turn, "connector_id"), s(turn, "id")],
-    )?;
+    connectors::set_document_metadata(db, &turn.connector_id, &turn.id, &metadata.to_string())?;
     Ok(())
 }
 
@@ -98,12 +82,12 @@ pub(crate) fn forget_stored(store: &Store) -> Result<usize> {
         let mut found: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
         let mut decided: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for turn in candidates(db, 100_000)? {
-            let (connector, repository) = (s(&turn, "connector_id"), s(&turn, "repository_id"));
-            let metadata: Value = serde_json::from_str(s(&turn, "metadata")).unwrap_or(Value::Null);
+            let (connector, repository) = (turn.connector_id.as_str(), turn.repository_id.as_str());
+            let metadata: Value = serde_json::from_str(&turn.metadata).unwrap_or(Value::Null);
             if !decided.contains_key(repository) {
                 decided.insert(repository.to_string(), cited(db, repository)?);
             }
-            let source = crate::invalidation::connector_document_id(connector, s(&turn, "id"));
+            let source = crate::invalidation::connector_document_id(connector, &turn.id);
             let private = policy(&metadata)["private_spans_dropped"]
                 .as_u64()
                 .is_some_and(|dropped| dropped > 0);
@@ -114,7 +98,7 @@ pub(crate) fn forget_stored(store: &Store) -> Result<usize> {
             found
                 .entry((repository.to_string(), connector.to_string()))
                 .or_default()
-                .insert(s(&turn, "id").to_string());
+                .insert(turn.id.clone());
         }
         let mut removed = 0;
         for ((repository, connector), documents) in found {

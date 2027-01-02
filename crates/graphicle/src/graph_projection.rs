@@ -1,10 +1,10 @@
 //! Projection of a repository head set into the typed code graph and its
 //! bi-temporal `gf_*` tables. One resident graph per `(repository_id, episode)`.
-use crate::db::{Connection, params};
+use crate::db::Connection;
 use crate::platform::CanonicalExt;
 use crate::{
     Error, Result, digest, now,
-    store::{Principal, Store, one, repo, rows, s},
+    store::{Principal, Store, repo, s},
     string,
 };
 use graphicle::{
@@ -14,6 +14,15 @@ use graphicle::{
     session::{GraphHandle, registry},
 };
 use graphicle_memory::graph::identity::{self, IdentityOptions};
+use graphicle_store::{
+    Budget, Effect, Outcome, Page, Precondition, Scope,
+    cross_repo::{AccessState, CrossRepoStore, EdgeRow, EdgeSide, UnresolvedRow},
+    episode::{
+        ClosedEdge, Contradiction, EdgeRef, EpisodeDelta, EpisodeEdge, EpisodeNode, EpisodeStore,
+        NewEpisode, UnresolvedCall,
+    },
+    projection::ProjectionStore,
+};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::{
@@ -321,12 +330,32 @@ fn edge_key_value(text: &str) -> Value {
     }
 }
 
+pub(crate) fn scope(workspace: &str, repository: &str) -> Scope {
+    Scope {
+        workspace: workspace.into(),
+        credential: String::new(),
+        permission: String::new(),
+        namespace: None,
+        repository: Some(repository.into()),
+    }
+}
+
 pub fn episode_row(db: &Connection, repository: &str, episode: &str) -> Result<Option<Value>> {
-    one(
-        db,
-        "SELECT episode,sequence,created_at,node_count,edge_count,directed,multigraph,attributes,parent_episode FROM gf_episodes WHERE repository_id=? AND episode=?",
-        params![repository, episode],
-    )
+    Ok(db
+        .episode(&scope("", repository), repository, episode)?
+        .map(|row| {
+            json!({
+                "episode": row.episode,
+                "sequence": row.sequence,
+                "created_at": row.created_at,
+                "node_count": row.node_count,
+                "edge_count": row.edge_count,
+                "directed": i64::from(row.directed),
+                "multigraph": i64::from(row.multigraph),
+                "attributes": row.attributes,
+                "parent_episode": row.parent,
+            })
+        }))
 }
 
 /// Whether `episode` has been recorded for this repository (G04 arm gate).
@@ -381,12 +410,8 @@ pub fn episode_heads(
     if episode_of(&current) == episode {
         return Ok(Some(current));
     }
-    for snapshot in rows(
-        db,
-        "SELECT manifest FROM repo_snapshots WHERE repository_id=? ORDER BY created_at DESC",
-        [repository],
-    )? {
-        let manifest: BTreeMap<String, Value> = serde_json::from_str(s(&snapshot, "manifest"))?;
+    for snapshot in db.snapshot_manifests(&scope("", repository), repository)? {
+        let manifest: BTreeMap<String, Value> = serde_json::from_str(&snapshot)?;
         let heads: BTreeMap<String, String> = manifest
             .into_iter()
             .map(|(path, entry)| (path, s(&entry, "sha256").to_string()))
@@ -398,6 +423,8 @@ pub fn episode_heads(
     Ok(None)
 }
 
+const CHUNK: usize = 1000;
+
 pub fn persist_with_report(
     db: &Connection,
     repository: &str,
@@ -405,10 +432,11 @@ pub fn persist_with_report(
     graph: &Graph,
     extraction: Option<&Value>,
 ) -> Result<bool> {
-    if episode_row(db, repository, episode)?.is_some() {
+    let scope = scope("", repository);
+    if db.episode(&scope, repository, episode)?.is_some() {
         return Ok(false);
     }
-    let write = crate::graph_delta::ProjectionWrite::begin(db)?;
+    let write = db.begin_projection(&scope)?;
     let stamp = now();
     let heads = crate::store::heads(db, repository)?;
     let delta = crate::graph_delta::Plan::new(db, repository, graph)?;
@@ -423,310 +451,119 @@ pub fn persist_with_report(
     if head_set {
         attributes[SOURCE_HEADS] = json!(heads);
     }
-    let sequence: i64 = db.query_row(
-        "SELECT coalesce(max(sequence),0)+1 FROM gf_episodes WHERE repository_id=?",
-        [repository],
-        |r| r.get(0),
+    let parent = db.latest(&scope, repository)?;
+    let unresolved_calls = graph.attributes()[UNRESOLVED_CALLS]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|call| UnresolvedCall {
+            caller: call["caller"].as_str().unwrap_or("").into(),
+            callee: call["callee"].as_str().unwrap_or("").into(),
+            call: graphicle_memory::text::canonical(call),
+        })
+        .collect();
+    let mut writer = db.record(
+        &scope,
+        &NewEpisode {
+            repository: repository.into(),
+            episode: episode.into(),
+            created_at: stamp.clone(),
+            created_us: crate::temporal_graph::instant(&stamp)?,
+            node_count: graph.node_count(),
+            edge_count: graph.edge_count(),
+            directed: graph.is_directed(),
+            multigraph: graph.is_multigraph(),
+            attributes: graphicle_memory::text::canonical(&attributes),
+            dirty_owners: delta.dirty().iter().cloned().collect(),
+            unresolved_calls,
+        },
     )?;
-    // History is a DAG over tree digests: the parent is whatever was `latest`
-    // when this episode was recorded (merges are not reconstructed here).
-    let parent: Option<String> = one(
-        db,
-        "SELECT episode FROM gf_episodes WHERE repository_id=? ORDER BY sequence DESC LIMIT 1",
-        [repository],
-    )?
-    .map(|row| s(&row, "episode").to_string());
-    db.execute(
-        "INSERT INTO gf_episodes(repository_id,episode,sequence,created_at,node_count,edge_count,directed,multigraph,attributes,parent_episode) VALUES(?,?,?,?,?,?,?,?,?,?)",
-        params![
-            repository,
-            episode,
-            sequence,
-            stamp,
-            graph.node_count() as i64,
-            graph.edge_count() as i64,
-            graph.is_directed(),
-            graph.is_multigraph(),
-            graphicle_memory::text::canonical(&attributes),
-            parent,
-        ],
-    )?;
-    let recorded = crate::temporal_graph::instant(&stamp)?;
-    crate::temporal_graph::observe(
-        db,
-        repository,
-        episode,
-        "default",
-        recorded,
-        recorded,
-        "projection",
-    )?;
-    persist_unresolved_calls(db, repository, episode, graph, &stamp)?;
-    // A projection writes hundreds of thousands of rows in one transaction;
-    // the default 2 MiB page cache spills dirty pages to the WAL mid-way and
-    // reads them back. The cache is a cap, released with this connection.
-    db.pragma_update(None, "cache_size", -262_144)?;
-
-    // Live rows are compared by a digest of their canonical attributes so the
-    // diff holds one small entry per row instead of every attribute blob.
-    let mut live_nodes: HashMap<String, (i64, Digest)> = HashMap::new();
-    {
-        let mut select = db.prepare_cached(
-            "SELECT id,node_id,attributes FROM gf_nodes WHERE repository_id=? AND valid_to_episode IS NULL AND owner IN (SELECT value FROM json_each(?))",
-        )?;
-        let mut live = select.query(params![repository, delta.dirty_json])?;
-        while let Some(row) = live.next()? {
-            let id: i64 = row.get(0)?;
-            let node_id: String = row.get(1)?;
-            let attributes = column_str(row, 2)?;
-            live_nodes.insert(node_id, (id, digest_of(attributes.as_bytes())));
-        }
-    }
-    // Rows go to the store in multi-row statements (`crate::db::Batch`):
-    // one round trip per thousand rows keeps the write transaction short.
-    let mut closed_node_ids: Vec<i64> = Vec::new();
-    let mut insert_node = db.batch(
-        "INSERT INTO gf_nodes(repository_id,node_id,attributes,valid_from_episode,created_at,owner) VALUES",
-        6,
-        "",
-    );
     let nodes = graph.nodes();
     let node_ids: Vec<String> = nodes.iter().map(|node| text(&node.id)).collect();
-    // Dependency bookkeeping for the nodes this episode inserted or closed;
-    // unchanged nodes keep the `graph_node → file` rows of their own episode.
-    let mut inserted_nodes: Vec<(usize, &str)> = Vec::new();
-    let mut attributes = String::new();
+    let mut chunk = EpisodeDelta::default();
+    let mut buffer = String::new();
     for (index, node) in nodes.iter().enumerate() {
         if !delta.changed(&node.attributes) {
             continue;
         }
-        canonical_into(&mut attributes, &node.attributes);
-        match live_nodes.remove(&node_ids[index]) {
-            Some((_, existing)) if existing == digest_of(attributes.as_bytes()) => {}
-            other => {
-                if let Some((id, _)) = other {
-                    closed_node_ids.push(id);
-                }
-                insert_node.push(params![
-                    repository,
-                    node_ids[index],
-                    attributes,
-                    episode,
-                    stamp,
-                    crate::graph_delta::owner(&node.attributes)
-                ])?;
-                inserted_nodes.push((index, node_ids[index].as_str()));
-            }
+        canonical_into(&mut buffer, &node.attributes);
+        chunk.nodes.push(EpisodeNode {
+            id: node_ids[index].clone(),
+            owner: crate::graph_delta::owner(&node.attributes).into(),
+            data: std::mem::take(&mut buffer),
+        });
+        if chunk.nodes.len() >= CHUNK {
+            writer.append(std::mem::take(&mut chunk))?;
         }
     }
-    closed_node_ids.extend(live_nodes.values().map(|(id, _)| *id));
-    insert_node.flush()?;
-    close_rows(db, "gf_nodes", episode, &stamp, &closed_node_ids)?;
-    let closed_nodes: Vec<String> = live_nodes.into_keys().collect();
-
-    let mut live_edges: HashMap<Vec<u8>, (i64, Digest)> = HashMap::new();
-    {
-        let mut select = db.prepare_cached(
-            "SELECT id,source,target,relation,key,attributes FROM gf_edges WHERE repository_id=? AND valid_to_episode IS NULL AND owner IN (SELECT value FROM json_each(?))",
-        )?;
-        let mut live = select.query(params![repository, delta.dirty_json])?;
-        let mut identity = Vec::new();
-        while let Some(row) = live.next()? {
-            let id: i64 = row.get(0)?;
-            edge_identity(
-                &mut identity,
-                column_str(row, 1)?,
-                column_str(row, 2)?,
-                column_str(row, 3)?,
-                column_str(row, 4)?,
-            );
-            let attributes = column_str(row, 5)?;
-            live_edges.insert(identity.clone(), (id, digest_of(attributes.as_bytes())));
-        }
-    }
-    let mut closed_edge_ids: Vec<i64> = Vec::new();
-    // Edge rows are inserted with ids taken from their sequence ahead, a
-    // thousand at a time, so that their sources can name them in the same
-    // batches.
-    let mut insert_edge = db.batch(
-        "INSERT INTO gf_edges(id,repository_id,source,target,relation,key,attributes,valid_from_episode,created_at,owner) VALUES",
-        10,
-        "",
-    );
-    let mut insert_source = db.batch(
-        "INSERT INTO gf_edge_sources(repository_id,edge_row_id,relpath,source_location,derivation) VALUES",
-        5,
-        "",
-    );
-    let mut fresh_ids: std::collections::VecDeque<i64> = std::collections::VecDeque::new();
-    // Persisted row id of every graph edge, in `iter_edges` order, for the
-    // contradiction check of the edges closed below.
-    let mut row_ids: Vec<Option<i64>> = Vec::with_capacity(graph.edge_count());
-    let mut identity = Vec::new();
-    let mut key = String::new();
     for (source, target, edge) in graph.iter_edges() {
         if !delta.changed(&edge.attributes) {
-            row_ids.push(None);
             continue;
         }
-        let relation = edge
-            .attributes
-            .get("relation")
-            .map(text)
-            .unwrap_or_default();
-        key.clear();
-        if !edge.key.is_null() {
-            key.push_str(&edge.key.to_string());
-        }
-        edge_identity(
-            &mut identity,
-            &node_ids[source],
-            &node_ids[target],
-            &relation,
-            &key,
-        );
-        canonical_into(&mut attributes, &edge.attributes);
-        let row_id = match live_edges.remove(&identity) {
-            Some((id, existing)) if existing == digest_of(attributes.as_bytes()) => id,
-            other => {
-                if let Some((id, _)) = other {
-                    closed_edge_ids.push(id);
-                }
-                if fresh_ids.is_empty() {
-                    fresh_ids.extend(db.next_ids("gf_edges", "id", crate::db::Batch::ROWS)?);
-                }
-                let id = fresh_ids
-                    .pop_front()
-                    .ok_or_else(|| Error::bad("No edge id was allocated"))?;
-                insert_edge.push(params![
-                    id,
-                    repository,
-                    node_ids[source],
-                    node_ids[target],
-                    relation,
-                    key,
-                    attributes,
-                    episode,
-                    stamp,
-                    crate::graph_delta::owner(&edge.attributes)
-                ])?;
-                let field = |key: &str| {
-                    edge.attributes
-                        .get(key)
-                        .filter(|v| !v.is_null())
-                        .map(text)
-                        .unwrap_or_default()
-                };
-                // A source row names its edge row: the edge batch goes
-                // first whenever the source batch is about to be sent.
-                if insert_source.full_after_one() {
-                    insert_edge.flush()?;
-                }
-                insert_source.push(params![
-                    repository,
-                    id,
-                    field("source_file"),
-                    field("source_location"),
-                    field("derivation")
-                ])?;
-                id
-            }
+        let field = |key: &str| {
+            edge.attributes
+                .get(key)
+                .filter(|v| !v.is_null())
+                .map(text)
+                .unwrap_or_default()
         };
-        row_ids.push(Some(row_id));
-    }
-    insert_edge.flush()?;
-    insert_source.flush()?;
-    close_rows(db, "gf_edges", episode, &stamp, &closed_edge_ids)?;
-    if !live_edges.is_empty() {
-        // Cardinality-one relations in the new graph: (relation, subject) →
-        // the subject's targets with their persisted row ids. Only needed
-        // when an edge disappeared.
-        let mut single_now: HashMap<(String, String), Vec<(String, i64)>> = HashMap::new();
-        let mut find_row = db.prepare_cached("SELECT id FROM gf_edges WHERE repository_id=? AND source=? AND target=? AND relation=? AND key=? AND valid_to_episode IS NULL")?;
-        for (row_id, (source, target, edge)) in row_ids.iter().zip(graph.iter_edges()) {
-            let relation = edge
+        canonical_into(&mut buffer, &edge.attributes);
+        chunk.edges.push(EpisodeEdge {
+            from: node_ids[source].clone(),
+            to: node_ids[target].clone(),
+            relation: edge
                 .attributes
                 .get("relation")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if let Some((subject, other)) = single_valued(
-                relation,
-                &node_ids[source],
-                &node_ids[target],
-                &edge.attributes,
-            ) {
-                let id = match row_id {
-                    Some(id) => *id,
-                    None => {
-                        let key = if edge.key.is_null() {
-                            String::new()
-                        } else {
-                            edge.key.to_string()
-                        };
-                        find_row.query_row(
-                            params![
-                                repository,
-                                node_ids[source],
-                                node_ids[target],
-                                relation,
-                                key
-                            ],
-                            |row| row.get(0),
-                        )?
-                    }
-                };
-                single_now
-                    .entry((relation.to_string(), subject))
-                    .or_default()
-                    .push((other, id));
-            }
-        }
-        let mut closed: Vec<i64> = live_edges.into_values().map(|(id, _)| id).collect();
-        closed.sort_unstable();
-        let mut old_edge =
-            db.prepare_cached("SELECT source,target,relation,attributes FROM gf_edges WHERE id=?")?;
-        close_rows(db, "gf_edges", episode, &stamp, &closed)?;
-        for id in &closed {
-            let (source, target, relation, attributes): (String, String, String, String) =
-                old_edge.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-            record_contradiction(
-                db,
-                repository,
-                episode,
-                &stamp,
-                graph,
-                &single_now,
-                (&source, &target, &relation, *id, &attributes),
-            )?;
+                .map(text)
+                .unwrap_or_default(),
+            key: edge_key_text(&edge.key),
+            owner: crate::graph_delta::owner(&edge.attributes).into(),
+            data: std::mem::take(&mut buffer),
+            source_file: field("source_file"),
+            source_location: field("source_location"),
+            derivation: field("derivation"),
+        });
+        if chunk.edges.len() >= CHUNK {
+            writer.append(std::mem::take(&mut chunk))?;
         }
     }
-    drop(row_ids);
-    drop(insert_node);
-    drop(insert_edge);
-    drop(insert_source);
-    // Live nodes are fresh derivations of their source files.
+    writer.append(chunk)?;
+    let report = writer.commit(Precondition::IfAbsent)?;
+    if !report.closed_edges.is_empty() {
+        let contradictions = contradictions_of(
+            db,
+            &scope,
+            repository,
+            graph,
+            &node_ids,
+            &report.closed_edges,
+        )?;
+        db.record_contradictions(&scope, repository, episode, &stamp, &contradictions)?;
+    }
+    let position: HashMap<&str, usize> = node_ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (id.as_str(), index))
+        .collect();
     let workspace = crate::invalidation::workspace_of(db, repository)?;
     crate::invalidation::record_graph_nodes(
         db,
         &workspace,
         repository,
-        inserted_nodes.iter().map(|(index, node_id)| {
+        report.inserted_nodes.iter().map(|id| {
             (
-                *node_id,
-                nodes[*index]
+                id.as_str(),
+                nodes[position[id.as_str()]]
                     .attributes
                     .get("relpath")
                     .and_then(Value::as_str)
                     .filter(|p| !p.is_empty()),
             )
         }),
-        closed_nodes.iter().map(String::as_str),
-        inserted_nodes.len() < nodes.len(),
+        report.closed_nodes.iter().map(String::as_str),
+        report.inserted_nodes.len() < nodes.len(),
     )?;
     delta.finish(db, repository)?;
-    // The live-symbol table follows the current head set's
-    // episode, by the files this projection rewrote when it described the
-    // previous one, and pins quotes that waited for this content.
     if head_set {
         crate::symbols::record(
             db,
@@ -742,37 +579,100 @@ pub fn persist_with_report(
     Ok(true)
 }
 
-type Digest = [u8; 16];
-
-/// Borrow a TEXT column without copying it out of the row.
-fn column_str(row: &crate::db::Row, index: usize) -> crate::db::Result<&str> {
-    row.get_ref(index)?.as_str().map_err(crate::db::Error::from)
-}
-
-/// Borrow a nullable TEXT column.
-fn column_opt_str(row: &crate::db::Row, index: usize) -> crate::db::Result<Option<&str>> {
-    row.get_ref(index)?
-        .as_str_or_null()
-        .map_err(crate::db::Error::from)
-}
-
-/// Truncated SHA-256 of an attribute blob: enough to compare live rows with
-/// the new graph without holding every blob in memory.
-fn digest_of(bytes: &[u8]) -> Digest {
-    let hash = ring::digest::digest(&ring::digest::SHA256, bytes);
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&hash.as_ref()[..16]);
-    out
-}
-
-/// One allocation per lookup key, with length-prefixed columns: JSON strings
-/// can contain any delimiter, including decoded NUL characters.
-fn edge_identity(out: &mut Vec<u8>, source: &str, target: &str, relation: &str, key: &str) {
-    out.clear();
-    for part in [source, target, relation, key] {
-        out.extend_from_slice(&(part.len() as u64).to_le_bytes());
-        out.extend_from_slice(part.as_bytes());
+fn edge_key_text(key: &Value) -> String {
+    if key.is_null() {
+        String::new()
+    } else {
+        key.to_string()
     }
+}
+
+/// The closed edges of a cardinality-one relation whose subject now points
+/// at exactly one different target: contradictions, not disappearances.
+fn contradictions_of(
+    db: &Connection,
+    scope: &Scope,
+    repository: &str,
+    graph: &Graph,
+    node_ids: &[String],
+    closed: &[ClosedEdge],
+) -> Result<Vec<Contradiction>> {
+    let mut refs = Vec::new();
+    let mut subjects = Vec::new();
+    for (source, target, edge) in graph.iter_edges() {
+        let relation = edge
+            .attributes
+            .get("relation")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if let Some(pair) = single_valued(
+            relation,
+            &node_ids[source],
+            &node_ids[target],
+            &edge.attributes,
+        ) {
+            refs.push(EdgeRef {
+                from: node_ids[source].clone(),
+                to: node_ids[target].clone(),
+                relation: relation.to_string(),
+                key: edge_key_text(&edge.key),
+            });
+            subjects.push(pair);
+        }
+    }
+    let mut single_now: HashMap<(String, String), Vec<(String, i64)>> = HashMap::new();
+    for (((subject, other), edge), id) in subjects
+        .into_iter()
+        .zip(&refs)
+        .zip(db.live_edge_ids(scope, repository, &refs)?)
+    {
+        if let Some(id) = id {
+            single_now
+                .entry((edge.relation.clone(), subject))
+                .or_default()
+                .push((other, id));
+        }
+    }
+    let mut candidates = Vec::new();
+    for old in closed {
+        let attributes: Map<String, Value> = serde_json::from_str(&old.data).unwrap_or_default();
+        let Some((subject, old_other)) =
+            single_valued(&old.relation, &old.from, &old.to, &attributes)
+        else {
+            continue;
+        };
+        let Some(current) = single_now.get(&(old.relation.clone(), subject.clone())) else {
+            continue;
+        };
+        let [(new_other, new_row_id)] = current.as_slice() else {
+            continue;
+        };
+        if *new_other == old_other || interface_like(graph, &subject) {
+            continue;
+        }
+        candidates.push(Contradiction {
+            relation: old.relation.clone(),
+            subject,
+            old_target: old_other,
+            new_target: new_other.clone(),
+            old_edge: old.id,
+            new_edge: *new_row_id,
+        });
+    }
+    let old_targets: Vec<String> = candidates.iter().map(|c| c.old_target.clone()).collect();
+    let old_stable = db.stable_ids(scope, repository, &old_targets)?;
+    Ok(candidates
+        .into_iter()
+        .zip(old_stable)
+        .filter(|(candidate, old_stable)| {
+            let new_stable = graph
+                .node_index(&json!(candidate.new_target))
+                .and_then(|index| graph.nodes()[index].attributes.get("stable_id"))
+                .and_then(Value::as_str);
+            !matches!((new_stable, old_stable.as_deref()), (Some(new), Some(old)) if new == old)
+        })
+        .map(|(candidate, _)| candidate)
+        .collect())
 }
 
 /// `serde_json::Value` serialized with object keys in byte order: the same
@@ -887,96 +787,38 @@ fn interface_like(graph: &Graph, node_id: &str) -> bool {
         })
 }
 
-/// A closed edge of a cardinality-one relation whose subject now points at
-/// exactly one different target is a contradiction, not a disappearance.
-fn record_contradiction(
-    db: &Connection,
-    repository: &str,
-    episode: &str,
-    stamp: &str,
-    graph: &Graph,
-    single_now: &HashMap<(String, String), Vec<(String, i64)>>,
-    closed: (&str, &str, &str, i64, &str),
-) -> Result<()> {
-    let (source, target, relation, old_row_id, attributes) = closed;
-    let attributes: Map<String, Value> = serde_json::from_str(attributes).unwrap_or_default();
-    let Some((subject, old_other)) = single_valued(relation, source, target, &attributes) else {
-        return Ok(());
-    };
-    let Some(current) = single_now.get(&(relation.to_string(), subject.clone())) else {
-        return Ok(());
-    };
-    // Several targets in the new graph mean the relation is not one-valued
-    // for this subject in practice; nothing is marked.
-    let [(new_other, new_row_id)] = current.as_slice() else {
-        return Ok(());
-    };
-    if *new_other == old_other || interface_like(graph, &subject) {
-        return Ok(());
-    }
-    // Node ids are not durable identity: a file node can be re-keyed by an
-    // unrelated change (`base` ↔ `base_java_base`). The same entity under a
-    // new id is a re-identification, never a contradiction.
-    let new_stable = graph
-        .node_index(&json!(new_other))
-        .and_then(|index| graph.nodes()[index].attributes.get("stable_id"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let old_stable = one(
-        db,
-        "SELECT json_extract(attributes,'$.stable_id') AS stable_id FROM gf_nodes WHERE repository_id=? AND node_id=? ORDER BY id DESC LIMIT 1",
-        params![repository, old_other],
-    )?
-    .and_then(|row| row["stable_id"].as_str().map(str::to_string));
-    if let (Some(new_stable), Some(old_stable)) = (&new_stable, &old_stable)
-        && new_stable == old_stable
-    {
-        return Ok(());
-    }
-    db.execute(
-        "INSERT INTO gf_contradictions(repository_id,episode,relation,subject,old_target,new_target,old_edge_row_id,new_edge_row_id,recorded_at) VALUES(?,?,?,?,?,?,?,?,?)",
-        params![
-            repository,
-            episode,
-            relation,
-            subject,
-            old_other,
-            new_other,
-            old_row_id,
-            new_row_id,
-            stamp
-        ],
-    )?;
-    Ok(())
-}
-
 /// Contradiction markers recorded for `episode` (or every episode when `None`).
 pub fn contradictions(
     db: &Connection,
     repository: &str,
     episode: Option<&str>,
 ) -> Result<Vec<Value>> {
-    match episode {
-        Some(episode) => rows(
-            db,
-            "SELECT id,episode,relation,subject,old_target,new_target,old_edge_row_id,new_edge_row_id,recorded_at FROM gf_contradictions WHERE repository_id=? AND episode=? ORDER BY id",
-            params![repository, episode],
-        ),
-        None => rows(
-            db,
-            "SELECT id,episode,relation,subject,old_target,new_target,old_edge_row_id,new_edge_row_id,recorded_at FROM gf_contradictions WHERE repository_id=? ORDER BY id",
-            [repository],
-        ),
-    }
+    Ok(db
+        .contradictions(&scope("", repository), repository, episode)?
+        .into_iter()
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "episode": row.episode,
+                "relation": row.relation,
+                "subject": row.subject,
+                "old_target": row.old_target,
+                "new_target": row.new_target,
+                "old_edge_row_id": row.old_edge,
+                "new_edge_row_id": row.new_edge,
+                "recorded_at": row.recorded_at,
+            })
+        })
+        .collect())
 }
 
 /// Reconstruct the graph exactly as it was at `episode`.
 pub fn load(db: &Connection, repository: &str, episode: &str) -> Result<Graph> {
-    let row = episode_row(db, repository, episode)?
+    let scope = scope("", repository);
+    let row = db
+        .episode(&scope, repository, episode)?
         .ok_or_else(|| Error::bad("Unknown graph episode for this repository"))?;
-    let sequence = row["sequence"].as_i64().unwrap_or(0);
-    let multigraph = row["multigraph"] != 0;
-    let mut attributes: Value = serde_json::from_str(s(&row, "attributes"))?;
+    let mut attributes: Value = serde_json::from_str(&row.attributes)?;
     if let Value::Object(fields) = &mut attributes {
         fields.remove(EXTRACTION_RUN);
         fields.remove(SOURCE_HEADS);
@@ -987,104 +829,52 @@ pub fn load(db: &Connection, repository: &str, episode: &str) -> Result<Graph> {
             );
         }
     }
-    // As-of filter resolved in memory: the episode table is small, and the
-    // per-row join against it cost two index lookups for every node and edge.
-    let mut sequences: HashMap<String, i64> = HashMap::new();
-    {
-        let mut select =
-            db.prepare_cached("SELECT episode,sequence FROM gf_episodes WHERE repository_id=?")?;
-        let mut episodes = select.query([repository])?;
-        while let Some(episode) = episodes.next()? {
-            sequences.insert(episode.get(0)?, episode.get(1)?);
-        }
-    }
-    let as_of = |from: &str, to: Option<&str>| -> bool {
-        sequences.get(from).is_some_and(|&f| f <= sequence)
-            && to.is_none_or(|to| sequences.get(to).is_some_and(|&t| t > sequence))
-    };
-    // Rows stream straight into the graph: no node-link document in between.
     let mut graph = Graph::with_capacity(
-        row["directed"] != 0,
-        multigraph,
-        row["node_count"].as_u64().unwrap_or(0) as usize,
-        row["edge_count"].as_u64().unwrap_or(0) as usize,
+        row.directed,
+        row.multigraph,
+        row.node_count as usize,
+        row.edge_count as usize,
     );
     *graph.attributes_mut() = if attributes.is_object() {
         attributes
     } else {
         json!({})
     };
-    let is_latest = sequences.values().copied().max() == Some(sequence);
-    if is_latest {
-        let mut select = db.prepare_cached(
-            "SELECT node_id,attributes FROM gf_nodes WHERE repository_id=? AND valid_to_episode IS NULL ORDER BY id",
-        )?;
-        let mut nodes = select.query([repository])?;
-        while let Some(node) = nodes.next()? {
-            let mut fields: Map<String, Value> = serde_json::from_str(column_str(node, 1)?)?;
+    let mut page = Page {
+        after: None,
+        limit: CHUNK * 5,
+    };
+    loop {
+        let nodes = db.nodes(&scope, repository, episode, &page)?;
+        for node in nodes.items {
+            let mut fields: Map<String, Value> = serde_json::from_str(&node.data)?;
             fields.shift_remove("id");
-            graph.add_node(json!(column_str(node, 0)?), fields)?;
+            graph.add_node(json!(node.id), fields)?;
         }
-        drop(nodes);
-        let mut select = db.prepare_cached(
-            "SELECT source,target,key,attributes FROM gf_edges WHERE repository_id=? AND valid_to_episode IS NULL ORDER BY id",
-        )?;
-        let mut edges = select.query([repository])?;
-        while let Some(edge) = edges.next()? {
-            let mut fields: Map<String, Value> = serde_json::from_str(column_str(edge, 3)?)?;
+        match nodes.next {
+            Some(next) => page.after = Some(next),
+            None => break,
+        }
+    }
+    page.after = None;
+    loop {
+        let edges = db.edges(&scope, repository, episode, &page)?;
+        for edge in edges.items {
+            let mut fields: Map<String, Value> = serde_json::from_str(&edge.data)?;
             fields.shift_remove("source");
             fields.shift_remove("target");
-            let key = if multigraph {
+            let key = if row.multigraph {
                 fields.shift_remove("key");
-                Some(edge_key_value(column_str(edge, 2)?))
+                Some(edge_key_value(&edge.key))
             } else {
                 None
             };
-            graph.add_edge(
-                json!(column_str(edge, 0)?),
-                json!(column_str(edge, 1)?),
-                key,
-                fields,
-            )?;
+            graph.add_edge(json!(edge.from), json!(edge.to), key, fields)?;
         }
-        return Ok(graph);
-    }
-    let mut select = db.prepare_cached(
-        "SELECT node_id,attributes,valid_from_episode,valid_to_episode FROM gf_nodes WHERE repository_id=? ORDER BY id",
-    )?;
-    let mut nodes = select.query([repository])?;
-    while let Some(node) = nodes.next()? {
-        if !as_of(column_str(node, 2)?, column_opt_str(node, 3)?) {
-            continue;
+        match edges.next {
+            Some(next) => page.after = Some(next),
+            None => break,
         }
-        let mut fields: Map<String, Value> = serde_json::from_str(column_str(node, 1)?)?;
-        fields.shift_remove("id");
-        graph.add_node(json!(column_str(node, 0)?), fields)?;
-    }
-    drop(nodes);
-    let mut select = db.prepare_cached(
-        "SELECT source,target,key,attributes,valid_from_episode,valid_to_episode FROM gf_edges WHERE repository_id=? ORDER BY id",
-    )?;
-    let mut edges = select.query([repository])?;
-    while let Some(edge) = edges.next()? {
-        if !as_of(column_str(edge, 4)?, column_opt_str(edge, 5)?) {
-            continue;
-        }
-        let mut fields: Map<String, Value> = serde_json::from_str(column_str(edge, 3)?)?;
-        fields.shift_remove("source");
-        fields.shift_remove("target");
-        let key = if multigraph {
-            fields.shift_remove("key");
-            Some(edge_key_value(column_str(edge, 2)?))
-        } else {
-            None
-        };
-        graph.add_edge(
-            json!(column_str(edge, 0)?),
-            json!(column_str(edge, 1)?),
-            key,
-            fields,
-        )?;
     }
     Ok(graph)
 }
@@ -1149,24 +939,33 @@ pub(crate) fn passing(db: &Connection, repository: &str, episode: &str) -> Resul
 }
 
 pub fn episodes(db: &Connection, repository: &str) -> Result<Vec<Value>> {
-    let mut episodes = rows(
-        db,
-        "SELECT episode,sequence,created_at,node_count,edge_count,attributes,parent_episode FROM gf_episodes WHERE repository_id=? ORDER BY sequence",
-        [repository],
+    let rows = db.episodes(
+        &scope("", repository),
+        repository,
+        &Page {
+            after: None,
+            limit: usize::MAX / 2,
+        },
+        Budget {
+            max_rows: u32::MAX - 1,
+            max_bytes: u64::MAX,
+        },
     )?;
-    for episode in &mut episodes {
-        let attributes: Value =
-            serde_json::from_str(s(episode, "attributes")).unwrap_or(Value::Null);
-        let extraction = attributes
-            .get(EXTRACTION_RUN)
-            .cloned()
-            .unwrap_or(Value::Null);
-        if let Value::Object(fields) = episode {
-            fields.remove("attributes");
-            fields.insert("extraction".into(), extraction);
-        }
-    }
-    Ok(episodes)
+    rows.items
+        .into_iter()
+        .map(|row| {
+            let attributes: Value = serde_json::from_str(&row.attributes).unwrap_or(Value::Null);
+            Ok(json!({
+                "episode": row.episode,
+                "sequence": row.sequence,
+                "created_at": row.created_at,
+                "node_count": row.node_count,
+                "edge_count": row.edge_count,
+                "parent_episode": row.parent,
+                "extraction": attributes.get(EXTRACTION_RUN).cloned().unwrap_or(Value::Null),
+            }))
+        })
+        .collect()
 }
 
 /// Graph attribute holding the receiver-resolution leftovers; stored in
@@ -1188,55 +987,13 @@ fn episode_attributes(graph: &Graph, extraction: Option<&Value>) -> Value {
     attributes
 }
 
-/// Write the episode's `unresolved_calls` rows and close the rows of the
-/// previous episode (`valid_to_episode`), so only current + previous stay
-/// open for the report's receiver check and retention.
-fn persist_unresolved_calls(
-    db: &Connection,
-    repository: &str,
-    episode: &str,
-    graph: &Graph,
-    stamp: &str,
-) -> Result<()> {
-    db.execute(
-        "UPDATE gf_unresolved_calls SET valid_to_episode=?2 WHERE repository_id=?1 AND valid_to_episode IS NULL AND episode<>?2",
-        params![repository, episode],
-    )?;
-    let Some(calls) = graph.attributes()[UNRESOLVED_CALLS].as_array() else {
-        return Ok(());
-    };
-    let mut insert = db.batch(
-        "INSERT INTO gf_unresolved_calls(repository_id,episode,caller,callee,call,created_at) VALUES",
-        6,
-        "",
-    );
-    for call in calls {
-        let caller = call["caller"].as_str().unwrap_or("");
-        let callee = call["callee"].as_str().unwrap_or("");
-        insert.push(params![
-            repository,
-            episode,
-            caller,
-            callee,
-            graphicle_memory::text::canonical(call),
-            stamp,
-        ])?;
-    }
-    insert.flush()?;
-    Ok(())
-}
-
 /// The episode's `unresolved_calls` as stored in `gf_unresolved_calls`
 /// (empty once retention has dropped them).
 pub fn unresolved_calls(db: &Connection, repository: &str, episode: &str) -> Result<Vec<Value>> {
-    rows(
-        db,
-        "SELECT call FROM gf_unresolved_calls WHERE repository_id=? AND episode=? ORDER BY id",
-        params![repository, episode],
-    )?
-    .iter()
-    .map(|row| Ok(serde_json::from_str(s(row, "call"))?))
-    .collect()
+    db.unresolved_calls(&scope("", repository), repository, episode)?
+        .iter()
+        .map(|call| Ok(serde_json::from_str(call)?))
+        .collect()
 }
 
 /// Attach `label` (a commit sha, "main", "base", ...) to a recorded episode.
@@ -1251,33 +1008,29 @@ pub fn label_episode(
     if label.is_empty() || label.len() > 128 || label == "latest" || label == "working" {
         return Err(Error::bad("Invalid episode label"));
     }
-    if episode_row(db, repository, episode)?.is_none() {
+    let scope = scope(workspace, repository);
+    if db.episode(&scope, repository, episode)?.is_none() {
         return Err(Error::bad("Unknown graph episode for this repository"));
     }
-    if let Some(verified) = one(
-        db,
-        "SELECT episode FROM gf_commits WHERE repository_id=? AND oid=?",
-        params![repository, label],
-    )? && s(&verified, "episode") != episode
+    if let Some(verified) = db.commit_episode(&scope, repository, label)?
+        && verified != episode
     {
         return Err(Error::conflict(
             "A verified Git commit cannot be relabelled to a different episode",
         ));
     }
-    db.execute(
-        "INSERT INTO gf_episode_labels(workspace,repo,label,episode_id,created_at) VALUES(?,?,?,?,?) \
-         ON CONFLICT(workspace,repo,label) DO UPDATE SET episode_id=excluded.episode_id,created_at=excluded.created_at",
-        params![workspace, repository, label, episode, now()],
-    )?;
+    db.label(&scope, repository, episode, label, &now())?;
     Ok(())
 }
 
 pub fn labels(db: &Connection, workspace: &str, repository: &str) -> Result<Vec<Value>> {
-    rows(
-        db,
-        "SELECT label,episode_id,created_at FROM gf_episode_labels WHERE workspace=? AND repo=? ORDER BY label",
-        params![workspace, repository],
-    )
+    Ok(db
+        .labels(&scope(workspace, repository), repository)?
+        .into_iter()
+        .map(|label| {
+            json!({"label": label.name, "episode_id": label.episode, "created_at": label.created_at})
+        })
+        .collect())
 }
 
 /// Resolve an episode selector: a recorded episode id, a label, or
@@ -1303,26 +1056,17 @@ pub fn resolve_episode(
             return Ok(current);
         }
         "latest" => {
-            return one(
-                db,
-                "SELECT episode FROM gf_episodes WHERE repository_id=? ORDER BY sequence DESC LIMIT 1",
-                [repository],
-            )?
-            .map(|row| s(&row, "episode").to_string())
-            .ok_or_else(|| Error::bad("No graph episode recorded for this repository"));
+            return db
+                .latest(&scope(workspace, repository), repository)?
+                .ok_or_else(|| Error::bad("No graph episode recorded for this repository"));
         }
         _ => {}
     }
     if episode_row(db, repository, selector)?.is_some() {
         return Ok(selector.to_string());
     }
-    one(
-        db,
-        "SELECT episode_id FROM gf_episode_labels WHERE workspace=? AND repo=? AND label=?",
-        params![workspace, repository, selector],
-    )?
-    .map(|row| s(&row, "episode_id").to_string())
-    .ok_or_else(|| Error::bad("Unknown episode or label for this repository"))
+    db.label_target(&scope(workspace, repository), repository, selector)?
+        .ok_or_else(|| Error::bad("Unknown episode or label for this repository"))
 }
 
 fn info(
@@ -1362,30 +1106,41 @@ pub fn clear_stale_when_current(db: &Connection, repository: &str) -> Result<usi
     )
 }
 
-/// Build, persist and open the current head set inside one authorized transaction.
+/// The post-commit effect that reopens a recorded episode's graph handle.
+fn open_handle(repository: &str, episode: &str) -> Effect {
+    Effect::OpenGraphHandle {
+        repository: repository.to_string(),
+        episode: episode.to_string(),
+    }
+}
+
+/// Build and persist the current head set inside one authorized transaction;
+/// the registry open is an [`Effect::OpenGraphHandle`] the caller runs after
+/// the commit.
 pub fn project(
     db: &Connection,
     repository: &str,
     _principal: &Principal,
-) -> Result<ProjectionInfo> {
+) -> Result<Outcome<ProjectionInfo>> {
     let episode = current_episode(db, repository)?;
     if episode_row(db, repository, &episode)?.is_some() {
-        resident(db, repository, &episode)?;
         // A replayed head set's symbols become the live ones.
         crate::symbols::ensure(db, repository, &episode)?;
         clear_stale_when_current(db, repository)?;
-        return info(db, repository, &episode, true);
+        return Ok(Outcome::new(
+            info(db, repository, &episode, true)?,
+            vec![open_handle(repository, &episode)],
+        ));
     }
     let (episode, graph, extraction) =
         crate::phase::phase("graph_build", || build_graph_with_report(db, repository))?;
     crate::phase::phase("graph_persist", || {
         persist_with_report(db, repository, &episode, &graph, Some(&extraction))
     })?;
-    registry().open(
-        GraphHandle::new(graph),
-        Some(&graph_ref(repository, &episode)),
-    );
-    info(db, repository, &episode, false)
+    Ok(Outcome::new(
+        info(db, repository, &episode, false)?,
+        vec![open_handle(repository, &episode)],
+    ))
 }
 
 /// A graph built outside any write transaction: `(episode, graph, report)`.
@@ -1416,24 +1171,25 @@ pub fn project_prebuilt(
     repository: &str,
     principal: &Principal,
     built: Option<Built>,
-) -> Result<ProjectionInfo> {
+) -> Result<Outcome<ProjectionInfo>> {
     let episode = current_episode(db, repository)?;
     if episode_row(db, repository, &episode)?.is_some() {
-        resident(db, repository, &episode)?;
         crate::symbols::ensure(db, repository, &episode)?;
         clear_stale_when_current(db, repository)?;
-        return info(db, repository, &episode, true);
+        return Ok(Outcome::new(
+            info(db, repository, &episode, true)?,
+            vec![open_handle(repository, &episode)],
+        ));
     }
     match built {
         Some((built_episode, graph, extraction)) if built_episode == episode => {
             crate::phase::phase("graph_persist", || {
                 persist_with_report(db, repository, &episode, &graph, Some(&extraction))
             })?;
-            registry().open(
-                GraphHandle::new(graph),
-                Some(&graph_ref(repository, &episode)),
-            );
-            info(db, repository, &episode, false)
+            Ok(Outcome::new(
+                info(db, repository, &episode, false)?,
+                vec![open_handle(repository, &episode)],
+            ))
         }
         _ => project(db, repository, principal),
     }
@@ -1547,21 +1303,24 @@ pub fn project_store(
                     String,
                 ),
             }
-            let prepared = store.authorized_read(workspace, token, "read", |db, p| {
-                let repository = repo(db, p, &identifier)?;
-                let id = s(&repository, "id");
-                let heads = crate::store::heads(db, id)?;
-                let episode = episode_of(&heads);
-                if episode_row(db, id, &episode)?.is_some() {
-                    return Ok(Prepared::Recorded(episode));
-                }
-                let cache = cache_root(db, id);
-                let dir = crate::phase::phase("graph_materialize", || {
-                    crate::graph_materialize::prepare(db, id, &heads, cache.as_deref())
-                })?;
-                let scope = identity_scope(db, id)?;
-                Ok(Prepared::Ready(heads, episode, dir, cache, scope))
-            })?;
+            let prepared = store.read_as(
+                &crate::store::read_scope(workspace, token, "read"),
+                |db, p| {
+                    let repository = repo(db, p, &identifier)?;
+                    let id = s(&repository, "id");
+                    let heads = crate::store::heads(db, id)?;
+                    let episode = episode_of(&heads);
+                    if episode_row(db, id, &episode)?.is_some() {
+                        return Ok(Prepared::Recorded(episode));
+                    }
+                    let cache = cache_root(db, id);
+                    let dir = crate::phase::phase("graph_materialize", || {
+                        crate::graph_materialize::prepare(db, id, &heads, cache.as_deref())
+                    })?;
+                    let scope = identity_scope(db, id)?;
+                    Ok(Prepared::Ready(heads, episode, dir, cache, scope))
+                },
+            )?;
             match prepared {
                 Prepared::Recorded(episode) => {
                     recorded_episode = Some(episode);
@@ -1586,71 +1345,64 @@ pub fn project_store(
         load_resident(store, &identifier, &episode)?;
     }
     if built.is_none() {
-        let ready = store.authorized_read(workspace, token, "read", |db, p| {
-            let repository = repo(db, p, &identifier)?;
-            let id = s(&repository, "id");
-            let current = current_episode(db, id)?;
-            if episode_row(db, id, &current)?.is_none() {
-                return Err(Error::conflict("Repository changed while projecting"));
-            }
-            let symbols_ok =
-                crate::symbols::table_episode(db, id)?.as_deref() == Some(current.as_str());
-            let prefix = format!("{id}:");
-            let has_stale = one(
-                db,
-                "SELECT 1 AS yes FROM gf_stale WHERE workspace=? AND kind=? AND substr(id,1,length(?))=? LIMIT 1",
-                params![workspace, crate::invalidation::GRAPH_NODE, &prefix, &prefix],
-            )?
-            .is_some();
-            if crate::db::read_only() || (symbols_ok && !has_stale) {
-                return Ok(Some(info(db, id, &current, true)?));
-            }
-            Ok(None)
-        })?;
+        let ready = store.read_as(
+            &crate::store::read_scope(workspace, token, "read"),
+            |db, p| {
+                let repository = repo(db, p, &identifier)?;
+                let id = s(&repository, "id");
+                let current = current_episode(db, id)?;
+                if episode_row(db, id, &current)?.is_none() {
+                    return Err(Error::conflict("Repository changed while projecting"));
+                }
+                let symbols_ok =
+                    crate::symbols::table_episode(db, id)?.as_deref() == Some(current.as_str());
+                let prefix = format!("{id}:");
+                let has_stale = crate::invalidation::has_stale_prefix(
+                    db,
+                    workspace,
+                    crate::invalidation::GRAPH_NODE,
+                    &prefix,
+                )?;
+                if crate::db::read_only() || (symbols_ok && !has_stale) {
+                    return Ok(Some(info(db, id, &current, true)?));
+                }
+                Ok(None)
+            },
+        )?;
         if let Some(done) = ready {
             return Ok(done);
         }
     }
-    enum PersistOutcome {
-        Done(ProjectionInfo),
-        NeedResident(String, ProjectionInfo),
-    }
-    let outcome = store.authorized(workspace, token, "read", |db, p| {
-        let repository = repo(db, p, &identifier)?;
-        let identifier = s(&repository, "id");
-        let current = current_episode(db, identifier)?;
-        match built {
-            Some((episode, graph, extraction)) if episode == current => {
-                let recorded = crate::phase::phase("graph_persist", || {
-                    persist_with_report(db, identifier, &episode, &graph, Some(&extraction))
-                })?;
-                let details = info(db, identifier, &episode, !recorded)?;
-                if recorded {
-                    registry().open(
-                        GraphHandle::new(graph),
-                        Some(&graph_ref(identifier, &episode)),
-                    );
-                    Ok(PersistOutcome::Done(details))
-                } else {
-                    clear_stale_when_current(db, identifier)?;
-                    Ok(PersistOutcome::NeedResident(episode, details))
+    store
+        .write_as(
+            &crate::store::read_scope(workspace, token, "read"),
+            |db, p| {
+                let repository = repo(db, p, &identifier)?;
+                let identifier = s(&repository, "id");
+                let current = current_episode(db, identifier)?;
+                match built {
+                    Some((episode, graph, extraction)) if episode == current => {
+                        let recorded = crate::phase::phase("graph_persist", || {
+                            persist_with_report(db, identifier, &episode, &graph, Some(&extraction))
+                        })?;
+                        if !recorded {
+                            clear_stale_when_current(db, identifier)?;
+                        }
+                        Ok(Outcome::new(
+                            info(db, identifier, &episode, !recorded)?,
+                            vec![open_handle(identifier, &episode)],
+                        ))
+                    }
+                    Some(_) => Err(Error::conflict("Repository changed while projecting")),
+                    None => {
+                        crate::symbols::ensure(db, identifier, &current)?;
+                        clear_stale_when_current(db, identifier)?;
+                        Ok(Outcome::new(info(db, identifier, &current, true)?, vec![]))
+                    }
                 }
-            }
-            Some(_) => Err(Error::conflict("Repository changed while projecting")),
-            None => {
-                crate::symbols::ensure(db, identifier, &current)?;
-                clear_stale_when_current(db, identifier)?;
-                Ok(PersistOutcome::Done(info(db, identifier, &current, true)?))
-            }
-        }
-    })?;
-    match outcome {
-        PersistOutcome::Done(details) => Ok(details),
-        PersistOutcome::NeedResident(episode, details) => {
-            load_resident(store, &identifier, &episode)?;
-            Ok(details)
-        }
-    }
+            },
+        )
+        .map(|outcome| crate::effects::run(store, outcome))
 }
 
 impl Store {
@@ -1699,13 +1451,16 @@ impl Store {
         label: &str,
         episode: &str,
     ) -> Result<Value> {
-        self.authorized(workspace, token, "collect", |db, p| {
-            let repository = repo(db, p, repository)?;
-            let identifier = s(&repository, "id");
-            let resolved = resolve_episode(db, workspace, identifier, episode)?;
-            label_episode(db, workspace, identifier, label, &resolved)?;
-            Ok(json!({"label": label, "episode": resolved}))
-        })
+        self.write_as(
+            &crate::store::read_scope(workspace, token, "collect"),
+            |db, p| {
+                let repository = repo(db, p, repository)?;
+                let identifier = s(&repository, "id");
+                let resolved = resolve_episode(db, workspace, identifier, episode)?;
+                label_episode(db, workspace, identifier, label, &resolved)?;
+                Ok(json!({"label": label, "episode": resolved}))
+            },
+        )
     }
     /// The typed graph as it stood at an episode selector (`as_of`: episode
     /// id, commit-sha label, `latest`, `working`), reconstructed from the
@@ -1868,37 +1623,43 @@ const MANIFEST_SKIP_DIRS: &[&str] = &["node_modules/", "vendor/", ".venv/", "dis
 /// folder project is. An installed extension may narrow the repositories of
 /// a credential (`extension::Access::Repository`).
 pub fn repo_readable(db: &Connection, p: &Principal, repository: &str) -> Result<bool> {
+    Ok(readable_among(db, p, [repository])?.contains(repository))
+}
+
+/// The repositories of `candidates` the principal may read, by one read of
+/// the credential's revocations.
+fn readable_among<'a>(
+    db: &Connection,
+    p: &Principal,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Result<BTreeSet<String>> {
+    let candidates = candidates.into_iter();
     if p.role == "owner" {
-        return Ok(true);
+        return Ok(candidates.map(str::to_string).collect());
     }
-    // A PR scratch project holds copies of its folder project's code:
-    // it is readable only while that project is.
-    let revoked = one(
-        db,
-        "SELECT 1 AS revoked FROM gf_repo_access WHERE credential_id=?1 AND state='revoked' \
-         AND (repository_id=?2 OR repository_id IN (SELECT project_id FROM repo_pr_scratch WHERE repository_id=?2))",
-        params![p.credential, repository],
-    )?;
-    if revoked.is_some() {
-        return Ok(false);
-    }
-    // An installed extension may narrow the credential's repositories. A PR
-    // scratch project is asked about as its folder project, whose code it
-    // holds.
+    let hidden = db.hidden_repositories(&p.credential)?;
     let extensions = crate::extension::installed();
-    if extensions.is_empty() {
-        return Ok(true);
+    let mut readable = BTreeSet::new();
+    for repository in candidates.filter(|repository| !hidden.contains(*repository)) {
+        if extensions.is_empty() {
+            readable.insert(repository.to_string());
+            continue;
+        }
+        let scope = crate::folders::scratch_of(db, repository)?;
+        if extensions
+            .authorize(
+                db,
+                p,
+                &mut crate::extension::AccessRequest::new(crate::extension::Access::Repository(
+                    scope.as_deref().unwrap_or(repository),
+                )),
+            )
+            .is_ok()
+        {
+            readable.insert(repository.to_string());
+        }
     }
-    let scope = crate::folders::scratch_of(db, repository)?;
-    Ok(extensions
-        .authorize(
-            db,
-            p,
-            &mut crate::extension::AccessRequest::new(crate::extension::Access::Repository(
-                scope.as_deref().unwrap_or(repository),
-            )),
-        )
-        .is_ok())
+    Ok(readable)
 }
 
 /// Record `granted` / `revoked` repository access for a credential.
@@ -1909,34 +1670,22 @@ pub fn set_repo_access(
     credential: &str,
     state: &str,
 ) -> Result<()> {
-    if !["granted", "revoked"].contains(&state) {
-        return Err(Error::bad("Expected state granted or revoked"));
-    }
-    db.execute(
-        "INSERT INTO gf_repo_access(workspace_id,repository_id,credential_id,state,created_at) \
-         VALUES(?,?,?,?,?) ON CONFLICT(repository_id,credential_id) DO UPDATE SET state=excluded.state,created_at=excluded.created_at",
-        params![workspace, repository, credential, state, now()],
-    )?;
-    if state == "revoked" {
-        db.execute(
-            "UPDATE am_jobs SET state='cancelled',error='Repository access revoked',updated_at=?1 \
-             WHERE EXISTS (SELECT 1 FROM credentials c WHERE c.id=?2 AND c.workspace_id=?3 AND c.capability_hash=am_jobs.principal_hash AND am_jobs.memory_namespace IS NOT DISTINCT FROM c.memory_namespace) \
-             AND state IN ('queued','retry') \
-             AND (repository_id=?4 OR repository_id IN (SELECT repository_id FROM repo_pr_scratch WHERE project_id=?4))",
-            params![now(), credential, workspace, repository],
-        )?;
-    }
+    let state = match state {
+        "granted" => AccessState::Granted,
+        "revoked" => AccessState::Revoked,
+        _ => return Err(Error::bad("Expected state granted or revoked")),
+    };
+    db.set_repo_access(&scope(workspace, repository), repository, credential, state)?;
     Ok(())
+}
+
+fn blobs(db: &Connection, repository: &str, shas: &[String]) -> Result<BTreeMap<String, String>> {
+    Ok(db.object_texts(&scope("", repository), repository, shas)?)
 }
 
 /// The stored text of the file version `sha`.
 pub(crate) fn blob(db: &Connection, repository: &str, sha: &str) -> Result<Option<String>> {
-    Ok(one(
-        db,
-        "SELECT content FROM repo_objects WHERE repository_id=? AND sha256=?",
-        params![repository, sha],
-    )?
-    .map(|row| s(&row, "content").to_string()))
+    Ok(blobs(db, repository, &[sha.to_string()])?.remove(sha))
 }
 
 fn is_manifest(relpath: &str) -> bool {
@@ -1958,18 +1707,16 @@ pub fn manifests(
         .iter()
         .filter(|(relpath, _)| is_manifest(relpath))
         .collect();
-    if wanted.is_empty() {
-        return Ok(Vec::new());
-    }
-    let shas: Vec<&str> = wanted.iter().map(|(_, sha)| sha.as_str()).collect();
-    let blobs = crate::store::blobs_batch(db, repository, &shas)?;
-    let mut out = Vec::with_capacity(wanted.len());
-    for (relpath, sha) in wanted {
-        if let Some(text) = blobs.get(sha) {
-            out.push(PackageManifest::new(relpath.clone(), text.clone()));
-        }
-    }
-    Ok(out)
+    let shas: Vec<String> = wanted.iter().map(|(_, sha)| (*sha).clone()).collect();
+    let texts = blobs(db, repository, &shas)?;
+    Ok(wanted
+        .into_iter()
+        .filter_map(|(relpath, sha)| {
+            texts
+                .get(sha)
+                .map(|text| PackageManifest::new(relpath.clone(), text.clone()))
+        })
+        .collect())
 }
 
 /// The episode a repository takes part in linking with: the current head
@@ -1983,12 +1730,9 @@ pub(crate) fn linkable_episode(
     if episode_row(db, repository, &current)?.is_some() {
         return Ok(Some((current, true)));
     }
-    Ok(one(
-        db,
-        "SELECT episode FROM gf_episodes WHERE repository_id=? ORDER BY sequence DESC LIMIT 1",
-        [repository],
-    )?
-    .map(|row| (s(&row, "episode").to_string(), false)))
+    Ok(db
+        .latest(&scope("", repository), repository)?
+        .map(|episode| (episode, false)))
 }
 
 /// Project role that marks a PR scratch project: the projects
@@ -1999,82 +1743,19 @@ pub const PR_SCRATCH: &str = "pr_scratch";
 
 /// Ids of the workspace's `pr_scratch` projects.
 pub fn pr_scratch_projects(db: &Connection, workspace: &str) -> Result<BTreeSet<String>> {
-    Ok(rows(
-        db,
-        "SELECT r.repository_id FROM repo_project_roles r JOIN repo_projects p ON p.id=r.repository_id \
-         WHERE p.workspace_id=? AND r.role=?",
-        params![workspace, PR_SCRATCH],
-    )?
-    .iter()
-    .map(|row| s(row, "repository_id").to_string())
-    .collect())
-}
-
-/// Close the live rows `ids` of `table` in `episode` (set their
-/// `valid_to_episode` and `expired_at`), a thousand per statement.
-fn close_rows(db: &Connection, table: &str, episode: &str, stamp: &str, ids: &[i64]) -> Result<()> {
-    if db.engine() == crate::db::Engine::Sqlite {
-        // SQLite has no arrays: the ids as a JSON array.
-        for chunk in ids.chunks(crate::db::Batch::ROWS) {
-            db.execute(
-                &format!("UPDATE {table} SET valid_to_episode=?,expired_at=? WHERE id IN (SELECT value FROM json_each(?))"),
-                params![episode, stamp, json!(chunk).to_string()],
-            )?;
-        }
-        return Ok(());
-    }
-    for chunk in ids.chunks(crate::db::Batch::ROWS) {
-        let list = format!(
-            "{{{}}}",
-            chunk
-                .iter()
-                .map(i64::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        db.execute(
-            &format!("UPDATE {table} SET valid_to_episode=?,expired_at=? WHERE id = ANY(CAST(?::text AS bigint[]))"),
-            params![episode, stamp, list],
-        )?;
-    }
-    Ok(())
+    Ok(db.pr_scratch_projects(&scope(workspace, ""))?)
 }
 
 /// Whether [`mark_legacy_pr_projects`] has a project to mark.
 pub fn legacy_pr_projects_pending(db: &Connection) -> Result<bool> {
-    let (operator, pattern) = legacy_pattern(db);
-    Ok(db.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM repo_projects p WHERE p.project_key {operator} ? \
-             AND NOT EXISTS(SELECT 1 FROM repo_project_roles r WHERE r.repository_id=p.id))"
-        ),
-        [pattern],
-        |r| r.get(0),
-    )?)
-}
-
-/// A PR scratch copy's project key, `git:` and 64 hex digits, as SQLite's
-/// GLOB or PostgreSQL's regular expression.
-fn legacy_pattern(db: &Connection) -> (&'static str, String) {
-    if db.engine() == crate::db::Engine::Sqlite {
-        ("GLOB", format!("git:{}", "[0-9a-f]".repeat(64)))
-    } else {
-        ("~", "^git:[0-9a-f]{64}$".to_string())
-    }
+    Ok(db.legacy_pr_projects_pending()?)
 }
 
 /// Mark the projects earlier `graphicle pr` runs registered as `pr_scratch`:
 /// their key is `git:` and the sha256 of the checkout path. Idempotent; no
 /// other data changes.
 pub fn mark_legacy_pr_projects(db: &Connection) -> Result<usize> {
-    let (operator, pattern) = legacy_pattern(db);
-    Ok(db.execute(
-        &format!(
-            "INSERT INTO repo_project_roles(repository_id,role,created_at) \
-             SELECT id,?1,?2 FROM repo_projects WHERE project_key {operator} ?3 ON CONFLICT DO NOTHING"
-        ),
-        params![PR_SCRATCH, now(), pattern],
-    )?)
+    Ok(db.mark_legacy_pr_projects()?)
 }
 
 /// Cross-repository edges targeting the requested base/head revisions, or
@@ -2086,31 +1767,36 @@ pub fn cross_edges_into(
     repository: &str,
     episodes: Option<(&str, &str)>,
 ) -> Result<Vec<Value>> {
-    let (base, head) = episodes.unwrap_or(("", ""));
-    let mut out = Vec::new();
-    let mut readable: HashMap<String, bool> = HashMap::new();
-    for row in rows(
+    let edges = db.edges_into_at(&scope(&p.workspace, repository), repository, episodes)?;
+    let readable = readable_among(
         db,
-        "SELECT source_repository_id,source_episode,source_node_id,source_stable_id,target_episode,target_node_id,\
-         relation,confidence,derivation,module_path,symbol,line,version_constraint,exporter_version,version_status,valid_to_episode \
-         FROM gf_cross_edges WHERE workspace_id=?1 AND target_repository_id=?2 \
-         AND ((?3='' AND valid_to_episode IS NULL) OR (?3<>'' AND target_episode IN (?3,?4))) ORDER BY id",
-        params![p.workspace, repository, base, head],
-    )? {
-        let source = s(&row, "source_repository_id").to_string();
-        let allowed = match readable.get(&source) {
-            Some(allowed) => *allowed,
-            None => {
-                let allowed = repo_readable(db, p, &source)?;
-                readable.insert(source.clone(), allowed);
-                allowed
-            }
-        };
-        if allowed {
-            out.push(row);
-        }
-    }
-    Ok(out)
+        p,
+        edges.iter().map(|edge| edge.source_repository_id.as_str()),
+    )?;
+    Ok(edges
+        .into_iter()
+        .filter(|edge| readable.contains(&edge.source_repository_id))
+        .map(|edge| {
+            json!({
+                "source_repository_id": edge.source_repository_id,
+                "source_episode": edge.source_episode,
+                "source_node_id": edge.source_node_id,
+                "source_stable_id": edge.source_stable_id,
+                "target_episode": edge.target_episode,
+                "target_node_id": edge.target_node_id,
+                "relation": edge.relation,
+                "confidence": edge.confidence,
+                "derivation": edge.derivation,
+                "module_path": edge.module_path,
+                "symbol": edge.symbol,
+                "line": edge.line,
+                "version_constraint": edge.version_constraint,
+                "exporter_version": edge.exporter_version,
+                "version_status": edge.version_status,
+                "valid_to_episode": edge.valid_to_episode,
+            })
+        })
+        .collect())
 }
 
 /// Which side of a cross-repository edge a repository is on.
@@ -2134,33 +1820,17 @@ pub fn live_cross_edges(
     repository: &str,
     direction: CrossDirection,
 ) -> Result<Vec<Value>> {
-    let (own, other) = match direction {
-        CrossDirection::Outgoing => ("source_repository_id", "target_repository_id"),
-        CrossDirection::Incoming => ("target_repository_id", "source_repository_id"),
+    let (side, other): (_, fn(&EdgeRow) -> &str) = match direction {
+        CrossDirection::Outgoing => (EdgeSide::Source, |edge| &edge.target_repository_id),
+        CrossDirection::Incoming => (EdgeSide::Target, |edge| &edge.source_repository_id),
     };
-    let mut readable: HashMap<String, bool> = HashMap::new();
-    let mut out = Vec::new();
-    for edge in rows(
-        db,
-        &format!(
-            "SELECT * FROM gf_cross_edges WHERE workspace_id=?1 AND {own}=?2 AND valid_to_episode IS NULL ORDER BY id"
-        ),
-        params![p.workspace, repository],
-    )? {
-        let side = s(&edge, other).to_string();
-        let allowed = match readable.get(&side) {
-            Some(allowed) => *allowed,
-            None => {
-                let allowed = repo_readable(db, p, &side)?;
-                readable.insert(side, allowed);
-                allowed
-            }
-        };
-        if allowed {
-            out.push(edge);
-        }
-    }
-    Ok(out)
+    let edges = db.open_edges(&scope(&p.workspace, repository), repository, side)?;
+    let readable = readable_among(db, p, edges.iter().map(other))?;
+    edges
+        .iter()
+        .filter(|edge| readable.contains(other(edge)))
+        .map(|edge| Ok(serde_json::to_value(edge)?))
+        .collect()
 }
 
 /// Live unresolved cross-repository imports that name `repository` as a
@@ -2172,49 +1842,51 @@ pub fn cross_unresolved_toward(
     repository: &str,
     head_episode: Option<&str>,
 ) -> Result<Vec<Value>> {
-    let packages: Vec<String> = rows(
+    let (unresolved, packages) =
+        db.unresolved_toward(&scope(&p.workspace, repository), repository, head_episode)?;
+    let names_it = |row: &UnresolvedRow| {
+        row.candidates.iter().any(|c| c == repository)
+            || packages.iter().any(|name| {
+                name == &row.package
+                    || name.starts_with(&format!("{}/", row.package))
+                    || row.package.starts_with(&format!("{name}/"))
+            })
+    };
+    let unresolved: Vec<UnresolvedRow> = unresolved.into_iter().filter(names_it).collect();
+    let readable = readable_among(
         db,
-        "SELECT DISTINCT name FROM gf_cross_packages WHERE repository_id=?1 AND (?2::text IS NULL OR episode=?2)",
-        params![repository, head_episode],
-    )?
-    .iter()
-    .map(|r| s(r, "name").to_string())
-    .collect();
-    let mut out = Vec::new();
-    for mut row in rows(
-        db,
-        "SELECT source_repository_id,source_episode,source_node_id,source_stable_id,relpath,line,module_path,symbol,\
-         package,reason,candidates,version_constraint,exporter_version \
-         FROM gf_cross_unresolved u WHERE workspace_id=?1 AND source_repository_id<>?2 \
-         AND ((?3::text IS NULL AND valid_to_episode IS NULL) OR \
-              (?3::text IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(u.exporter_episodes) e WHERE e.key=?2 AND e.value=?3))) ORDER BY id",
-        params![p.workspace, repository, head_episode],
-    )? {
-        let candidates: Vec<String> =
-            serde_json::from_str(s(&row, "candidates")).unwrap_or_default();
-        let names_repo = candidates.iter().any(|c| c == repository);
-        let package = s(&row, "package");
-        let names_package = packages.iter().any(|name| {
-            name == package
-                || name.starts_with(&format!("{package}/"))
-                || package.starts_with(&format!("{name}/"))
-        });
-        if !(names_repo || names_package) {
-            continue;
-        }
-        if !repo_readable(db, p, s(&row, "source_repository_id"))? {
-            continue;
-        }
-        let mut visible = Vec::new();
-        for candidate in candidates {
-            if repo_readable(db, p, &candidate)? {
-                visible.push(candidate);
-            }
-        }
-        row["candidates"] = json!(json!(visible).to_string());
-        out.push(row);
-    }
-    Ok(out)
+        p,
+        unresolved.iter().flat_map(|row| {
+            std::iter::once(row.source_repository_id.as_str())
+                .chain(row.candidates.iter().map(String::as_str))
+        }),
+    )?;
+    Ok(unresolved
+        .into_iter()
+        .filter(|row| readable.contains(&row.source_repository_id))
+        .map(|row| {
+            let visible: Vec<&String> = row
+                .candidates
+                .iter()
+                .filter(|candidate| readable.contains(*candidate))
+                .collect();
+            json!({
+                "source_repository_id": row.source_repository_id,
+                "source_episode": row.source_episode,
+                "source_node_id": row.source_node_id,
+                "source_stable_id": row.source_stable_id,
+                "relpath": row.relpath,
+                "line": row.line,
+                "module_path": row.module_path,
+                "symbol": row.symbol,
+                "package": row.package,
+                "reason": row.reason,
+                "candidates": json!(visible).to_string(),
+                "version_constraint": row.version_constraint,
+                "exporter_version": row.exporter_version,
+            })
+        })
+        .collect())
 }
 
 /// A pass of [`crate::import_links`].
@@ -2266,17 +1938,11 @@ impl Store {
     /// Grant or revoke a credential's read access to one repository
     /// (`graph.access`; admin only).
     pub fn graph_access(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace, token, "admin", |db, p| {
+        self.write_as(&crate::store::read_scope(workspace, token, "admin"), |db, p| {
             let repository = repo(db, p, string(args, "repository_id", 100)?)?;
             let identifier = s(&repository, "id");
             let credential = string(args, "credential_id", 100)?;
-            if one(
-                db,
-                "SELECT id FROM credentials WHERE id=? AND workspace_id=?",
-                params![credential, workspace],
-            )?
-            .is_none()
-            {
+            if !graphicle_store_sql::connectors::credential_exists(db, workspace, credential)? {
                 return Err(Error::bad("Unknown credential in this workspace"));
             }
             let state = string(args, "state", 20)?;
@@ -2325,17 +1991,5 @@ mod tests {
         assert_eq!(out, graphicle_memory::text::canonical(&value));
         canonical_into(&mut out, &graphicle::record::Attributes::new());
         assert_eq!(out, "{}");
-    }
-
-    #[test]
-    fn edge_identity_keeps_column_boundaries() {
-        let mut first = Vec::new();
-        let mut second = Vec::new();
-        edge_identity(&mut first, "a\0b", "c", "calls", "");
-        edge_identity(&mut second, "a", "b\0c", "calls", "");
-        assert_ne!(first, second);
-        edge_identity(&mut first, "a", "b", "calls\0", "");
-        edge_identity(&mut second, "a", "b", "calls", "\0");
-        assert_ne!(first, second);
     }
 }

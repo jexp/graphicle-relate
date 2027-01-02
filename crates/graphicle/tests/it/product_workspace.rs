@@ -683,7 +683,11 @@ fn stored_and_held(f: &Fixture) -> (i64, u64) {
             )?)
         })
         .unwrap();
-    let held = graphicle_runtime::request_tally::requests_since(&f.store, &f.workspace, &start);
+    let held = graphicle_store::usage::UsageMeter::held_requests_since(
+        &f.store.pool,
+        &f.workspace,
+        &start,
+    );
     (stored, held)
 }
 

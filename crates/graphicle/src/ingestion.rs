@@ -31,9 +31,7 @@ pub const DEFAULT_QUEUED_BYTES: usize = 8 * 1024 * 1024;
 pub const MIN_QUEUED_BYTES: usize = 65536;
 /// Default concurrent model-bound jobs.
 pub const DEFAULT_MODEL_JOBS: usize = 2;
-/// First retry delay; doubles per attempt up to [`MAX_BACKOFF_SECONDS`].
-pub const BASE_BACKOFF_SECONDS: i64 = 30;
-pub const MAX_BACKOFF_SECONDS: i64 = 30 * 60;
+pub use graphicle_store_sql::jobs::{BASE_BACKOFF_SECONDS, MAX_BACKOFF_SECONDS, backoff};
 
 /// Operations answered inline under the caller's transaction; never jobs.
 pub const INTERACTIVE: &[&str] = &["context", "search", "impact", "status", "read", "source"];
@@ -123,19 +121,6 @@ pub fn check_queue_bytes(
         )));
     }
     Ok(())
-}
-
-/// Delay before attempt `attempt + 1` may start: 30 s, 60 s, 120 s, ... capped.
-pub fn backoff(attempt: u64) -> chrono::Duration {
-    let exponent = attempt.saturating_sub(1).min(16) as u32;
-    let seconds = BASE_BACKOFF_SECONDS
-        .saturating_mul(1i64 << exponent)
-        .min(MAX_BACKOFF_SECONDS);
-    chrono::Duration::seconds(seconds)
-}
-
-pub fn backoff_stamp(attempt: u64) -> String {
-    (chrono::Utc::now() + backoff(attempt)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
 /// Process-wide admission limiter for CPU- and model-bound work.
@@ -237,15 +222,6 @@ impl Limiter {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn backoff_doubles_and_caps() {
-        assert_eq!(backoff(0).num_seconds(), 30);
-        assert_eq!(backoff(1).num_seconds(), 30);
-        assert_eq!(backoff(2).num_seconds(), 60);
-        assert_eq!(backoff(3).num_seconds(), 120);
-        assert_eq!(backoff(40).num_seconds(), MAX_BACKOFF_SECONDS);
-    }
 
     #[test]
     fn bounds_floor_configuration() {

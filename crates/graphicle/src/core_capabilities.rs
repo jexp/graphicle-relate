@@ -50,13 +50,17 @@ pub fn not_included(
     token: &str,
     repository: &str,
 ) -> Result<Value> {
-    store.authorized_read(workspace, token, "read", |db, principal| {
-        repo(db, principal, repository)?;
-        Err(Error {
-            status: axum::http::StatusCode::NOT_IMPLEMENTED,
-            message: "This build does not include change-impact or execution-coverage operations"
-                .into(),
-            provider_failure: None,
-        })
-    })
+    store.read_as(
+        &crate::store::read_scope(workspace, token, "read"),
+        |db, principal| {
+            repo(db, principal, repository)?;
+            Err(Error {
+                status: axum::http::StatusCode::NOT_IMPLEMENTED,
+                message:
+                    "This build does not include change-impact or execution-coverage operations"
+                        .into(),
+                provider_failure: None,
+            })
+        },
+    )
 }
