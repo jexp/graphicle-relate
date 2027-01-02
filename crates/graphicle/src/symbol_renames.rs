@@ -13,10 +13,11 @@
 //! change a person has to read, and a refresh is the way to do it. The draft
 //! keeps the memory's text as written, so the reviewer sees where the old name
 //! stands.
-use crate::db::{Connection, params};
-use crate::store::{Principal, Store, one, repo, s};
+use crate::db::Connection;
+use crate::store::{Principal, Store, repo, s};
 use crate::{Error, Result, memory, string, symbols};
 use graphicle_memory::graph::span;
+use graphicle_store::symbols::SymbolIndex;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -72,15 +73,14 @@ fn successor(
         return Ok(None);
     };
     // The file as the memory cited it; an old version may have been pruned.
-    let Some(cited) = one(
-        db,
-        "SELECT content FROM repo_objects WHERE repository_id=? AND sha256=?",
-        params![repository, sha],
-    )?
+    let Some((_, cited)) = db
+        .object_contents(repository, &BTreeSet::from([sha.to_string()]))?
+        .into_iter()
+        .next()
     else {
         return Ok(None);
     };
-    let Some(before) = s(&cited, "content").get(start as usize..end as usize) else {
+    let Some(before) = cited.get(start as usize..end as usize) else {
         return Ok(None);
     };
     let content = s(doc, "content");
@@ -103,7 +103,7 @@ fn successor(
             || container(name) != container(qualified)
             || new.chars().count() < MIN_NAME
             || renamed(before, old, new).trim_end() != now
-            || s(&cited, "content").contains(now)
+            || cited.contains(now)
             || rows.iter().any(|other| {
                 other
                     .identity

@@ -7,8 +7,8 @@
 //! or to the process that syncs. A job no process takes would wait without a
 //! word, so the server then says what waits: on standard error ([`watch`])
 //! and in the job's status ([`ServeJobs::explain`]).
-use crate::db::{Connection, params};
-use crate::store::{Store, rows, s};
+use crate::db::Connection;
+use crate::store::{Store, s};
 use crate::{Error, Result, jobs, now};
 use clap::ValueEnum;
 use serde_json::{Value, json};
@@ -136,35 +136,23 @@ pub struct Waiting {
 /// job behind another job of its project is not ready.
 pub fn waiting(db: &Connection, mode: ServeJobs) -> Result<Option<Waiting>> {
     let stamp = now();
-    let running = rows(
-        db,
-        "SELECT DISTINCT kind FROM am_jobs WHERE state='running' AND lease_until>=?",
-        [&stamp],
-    )?;
-    if running.iter().any(|row| mode.leaves(s(row, "kind"))) {
+    let running = graphicle_store_sql::jobs::running_kinds(db, &stamp, false)?;
+    if running.iter().any(|kind| mode.leaves(kind)) {
         return Ok(None);
     }
     let mut found: Option<Waiting> = None;
-    for row in rows(
-        db,
-        "SELECT j.kind,count(*) AS jobs,min(CASE WHEN j.not_before>j.updated_at THEN j.not_before ELSE j.updated_at END) AS since \
-         FROM am_jobs j WHERE j.state IN ('queued','retry') AND j.not_before<=? \
-         AND NOT EXISTS (SELECT 1 FROM am_jobs r WHERE r.repository_id=j.repository_id AND r.state='running') \
-         GROUP BY j.kind ORDER BY j.kind",
-        params![stamp],
-    )? {
-        let kind = s(&row, "kind");
+    for (kind, jobs, since) in graphicle_store_sql::jobs::ready_kinds(db, &stamp)? {
+        let kind = kind.as_str();
         // A kind no process of this edition runs is not this mode's doing.
         if !mode.leaves(kind) || jobs::permission(kind).is_err() {
             continue;
         }
-        let since = s(&row, "since").to_string();
         let found = found.get_or_insert_with(|| Waiting {
             jobs: 0,
             kinds: Vec::new(),
             since: since.clone(),
         });
-        found.jobs += row["jobs"].as_u64().unwrap_or(0);
+        found.jobs += jobs;
         found.kinds.push(kind.to_string());
         found.since = found.since.clone().min(since);
     }

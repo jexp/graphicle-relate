@@ -25,12 +25,16 @@
 //! The plan comes first: [`plan`] changes nothing and ends with a hash;
 //! [`apply`] takes that hash and carries out exactly that plan, or refuses
 //! when anything in it changed.
-use crate::db::{Connection, TransactionBehavior};
+//!
+//! The store reads and edits live in `graphicle-store-sql`'s lifecycle
+//! module; this module is the filesystem edge: which paths may be touched,
+//! what the plan covers, and the receipts' assembly.
+use crate::db::TransactionBehavior;
 use crate::platform::CanonicalExt;
-use crate::store::{Principal, Store, one, rows, s};
+use crate::store::{Principal, Store, s};
 use crate::{Error, Result, digest, local};
+use graphicle_store_sql::lifecycle as sql;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The folder of the data folder where `graphicle backup` without a path
@@ -173,79 +177,17 @@ fn file_sha256(path: &Path) -> Result<(String, u64)> {
     Ok((format!("{:x}", hasher.finalize()), length))
 }
 
-/// Rows the store holds for `scope`, by table: every table with a
-/// `repository_id` column.
-fn counts(db: &Connection, scope: &[String]) -> Result<BTreeMap<String, i64>> {
-    let mut counts = BTreeMap::new();
-    for table in crate::store::tables(db)? {
-        let table = table.as_str();
-        if !crate::store::column_exists(db, table, "repository_id")? {
-            continue;
-        }
-        let sql = format!(
-            "SELECT count(*) FROM \"{}\" WHERE repository_id=?",
-            table.replace('"', "\"\"")
-        );
-        let mut n = 0i64;
-        for repository in scope {
-            n += db.query_row(&sql, [repository], |r| r.get::<_, i64>(0))?;
-        }
-        if n > 0 {
-            counts.insert(table.to_string(), n);
-        }
-    }
-    Ok(counts)
-}
-
-/// The projects of `scope` (and the PR scratch copies of `project` only the
-/// backup still records) that a backup holds, how many other projects it
-/// holds, and whether any of them belongs to another workspace.
-struct Held {
-    ids: Vec<String>,
-    others: i64,
-    foreign: bool,
-}
-
-fn held_in(db: &Connection, project: &str, scope: &[String], workspace: &str) -> Result<Held> {
-    let mut ids = scope.to_vec();
-    let scratch = crate::store::table_exists(db, "repo_pr_scratch")?;
-    if scratch {
-        for row in rows(
-            db,
-            "SELECT repository_id FROM repo_pr_scratch WHERE project_id=? ORDER BY repository_id",
-            [project],
-        )? {
-            let copy = s(&row, "repository_id").to_string();
-            if !ids.contains(&copy) {
-                ids.push(copy);
-            }
-        }
-    }
-    let (mut present, mut foreign) = (Vec::new(), false);
-    for id in ids {
-        if let Some(row) = one(
-            db,
-            "SELECT workspace_id FROM repo_projects WHERE id=?",
-            [&id],
-        )? {
-            foreign |= s(&row, "workspace_id") != workspace;
-            present.push(id);
-        }
-    }
-    let total: i64 = db.query_row("SELECT count(*) FROM repo_projects", [], |r| r.get(0))?;
-    Ok(Held {
-        others: total - present.len() as i64,
-        ids: present,
-        foreign,
-    })
-}
-
-/// [`held_in`] for a backup file: a SQLite file opened immutable, or an
-/// archive read into a scratch copy, so that reading it changes nothing;
+/// [`sql::held_in`] for a backup file: a SQLite file opened immutable, or
+/// an archive read into a scratch copy, so that reading it changes nothing;
 /// `Ok(None)` when it is not a readable Graphicle backup, or `Err` if
 /// opening or reading a valid PostgreSQL archive fails (for example in
 /// `--read-only` mode).
-fn held(path: &Path, project: &str, scope: &[String], workspace: &str) -> Result<Option<Held>> {
+fn held(
+    path: &Path,
+    project: &str,
+    scope: &[String],
+    workspace: &str,
+) -> Result<Option<sql::Held>> {
     let link_meta = std::fs::symlink_metadata(path)?;
     if link_meta.file_type().is_symlink() || !link_meta.is_file() {
         return Err(Error::bad(format!(
@@ -270,25 +212,7 @@ fn held(path: &Path, project: &str, scope: &[String], workspace: &str) -> Result
         (meta.dev(), meta.ino())
     };
     if crate::db::is_sqlite_file(path) {
-        let Some(path_str) = path.to_str() else {
-            return Ok(None);
-        };
-        let mut uri = String::from("file:");
-        for c in path_str.chars() {
-            match c {
-                '%' => uri.push_str("%25"),
-                '?' => uri.push_str("%3f"),
-                '#' => uri.push_str("%23"),
-                c => uri.push(c),
-            }
-        }
-        uri.push_str("?immutable=1");
-        let Ok(lite) = rusqlite::Connection::open_with_flags(
-            &uri,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                | rusqlite::OpenFlags::SQLITE_OPEN_URI
-                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        ) else {
+        let Some(db) = sql::open_sqlite_immutable(path) else {
             return Ok(None);
         };
         #[cfg(unix)]
@@ -302,11 +226,12 @@ fn held(path: &Path, project: &str, scope: &[String], workspace: &str) -> Result
                 )));
             }
         }
-        let db = Connection::from_sqlite(lite, path);
         if !crate::store::table_exists(&db, "repo_projects")? {
             return Ok(None);
         }
-        return Ok(Some(held_in(&db, project, scope, workspace)?));
+        return Ok(Some(
+            sql::held_in(&db, project, scope, workspace).map_err(crate::deletion::failed)?,
+        ));
     }
     if !crate::db::postgres_configured() {
         return Ok(None);
@@ -319,7 +244,9 @@ fn held(path: &Path, project: &str, scope: &[String], workspace: &str) -> Result
     if !crate::store::table_exists(&db, "repo_projects")? {
         return Ok(None);
     }
-    Ok(Some(held_in(&db, project, scope, workspace)?))
+    Ok(Some(
+        sql::held_in(&db, project, scope, workspace).map_err(crate::deletion::failed)?,
+    ))
 }
 
 /// The backups in the data folder's `backups` folder that hold a project of
@@ -420,25 +347,16 @@ fn backups(
 pub fn plan(store: &Store, session: &local::Session, requested: &str) -> Result<Value> {
     let id = local::project(store, session, Some(requested))?;
     let root = store.directory.canonical()?;
-    let (project, copies, store_rows, folders) = store.authorized_read(
-        &session.workspace,
-        &session.capability,
-        "admin",
+    let (project, copies, store_rows, folders) = store.read_as(
+        &crate::store::read_scope(&session.workspace, &session.capability, "admin"),
         |db, p| {
             let project = crate::store::repo(db, p, &id)?;
             let copies = crate::folders::scratch_projects(db, &id)?;
             let scope: Vec<String> = std::iter::once(id.clone())
                 .chain(copies.iter().cloned())
                 .collect();
-            let store_rows = counts(db, &scope)?;
-            let folders: Vec<String> = rows(
-                db,
-                "SELECT path FROM repo_folders WHERE repository_id=? AND path IS NOT NULL ORDER BY path",
-                [&id],
-            )?
-            .iter()
-            .map(|r| s(r, "path").to_string())
-            .collect();
+            let store_rows = sql::repository_counts(db, &scope).map_err(crate::deletion::failed)?;
+            let folders = sql::project_folders(db, &id).map_err(crate::deletion::failed)?;
             Ok((project, copies, store_rows, folders))
         },
     )?;
@@ -574,10 +492,10 @@ pub fn apply(
                 .map(str::to_string),
         )
         .collect();
-    let principal =
-        store.authorized_read(&session.workspace, &session.capability, "admin", |_, p| {
-            Ok(p.clone())
-        })?;
+    let principal = store.read_as(
+        &crate::store::read_scope(&session.workspace, &session.capability, "admin"),
+        |_, p| Ok(p.clone()),
+    )?;
     let mut cleaned = Vec::new();
     for backup in shown["backups"].as_array().into_iter().flatten() {
         cleaned.push(scrub(
@@ -673,6 +591,21 @@ pub fn apply(
     }))
 }
 
+/// The deletion receipts a backup's own chain gained when the projects of
+/// `order` went.
+fn scrub_receipts(receipts: &[Value]) -> Vec<Value> {
+    receipts
+        .iter()
+        .map(|receipt| {
+            json!({
+                "sequence": receipt["sequence"],
+                "digest": receipt["digest"],
+                "verified_local": receipt["verified_local"],
+            })
+        })
+        .collect()
+}
+
 /// Delete the projects of `scope` (and the PR scratch copies only the
 /// backup records) from the backup `relative`, as the store deletes them,
 /// with receipts in the backup's own chain; then pause its pending external
@@ -712,7 +645,8 @@ fn scrub(
     let copy = crate::archive::open_scratch(&path)?;
     let mut db = copy.connect()?;
     let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let held = held_in(&transaction, project, scope, &p.workspace)?;
+    let held = sql::held_in(&transaction, project, scope, &p.workspace)
+        .map_err(crate::deletion::failed)?;
     if held.foreign {
         return Err(changed());
     }
@@ -723,26 +657,21 @@ fn scrub(
     order.sort_by_key(|id| id == project);
     let mut receipts = Vec::with_capacity(order.len());
     for id in &order {
-        let receipt = crate::maintenance::delete_project(
+        receipts.push(crate::maintenance::delete_project(
             &transaction,
             p,
             id,
             json!({"offboarding": {"backup": relative}}),
             false,
             None,
-        )?;
-        receipts.push(json!({
-            "sequence": receipt["sequence"],
-            "digest": receipt["digest"],
-            "verified_local": receipt["verified_local"],
-        }));
+        )?);
     }
-    transaction.execute(
-        "UPDATE am_projection_cleanup SET state='paused',lease_token=NULL,lease_until=NULL WHERE state!='complete'",
-        [],
-    )?;
+    sql::pause_projection_cleanup(&transaction).map_err(crate::deletion::failed)?;
     transaction.commit()?;
-    let left = held_in(&db, project, scope, &p.workspace)?.ids.len();
+    let left = sql::held_in(&db, project, scope, &p.workspace)
+        .map_err(crate::deletion::failed)?
+        .ids
+        .len();
     crate::archive::replace(&db, &path, copy.tables.as_ref())?;
     drop(db);
     drop(copy);
@@ -763,65 +692,8 @@ fn scrub(
         "other_projects_kept": held.others,
         "integrity": integrity,
         "verified": verified,
-        "receipts": receipts,
+        "receipts": scrub_receipts(&receipts),
     }))
-}
-
-/// Index the foreign keys of a SQLite backup that no index of theirs starts
-/// with, and name the indexes made. A backup keeps the tables of the release
-/// that wrote it, and earlier ones lacked indexes that the cascade of a
-/// removed project needs: each removed edge read the whole of
-/// `gf_edge_sources`. Nothing here removes a workspace, so the keys that name
-/// one are left out.
-fn index_references(db: &Connection) -> Result<Vec<String>> {
-    let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
-    let mut keys: BTreeMap<(String, i64), Vec<String>> = Default::default();
-    for row in rows(
-        db,
-        "SELECT m.name AS child,k.id,k.\"from\" AS name FROM sqlite_master m,pragma_foreign_key_list(m.name) k \
-         WHERE m.type='table' AND k.\"table\"<>'workspaces' ORDER BY m.name,k.id,k.seq",
-        [],
-    )? {
-        keys.entry((
-            s(&row, "child").to_string(),
-            row["id"].as_i64().unwrap_or(0),
-        ))
-        .or_default()
-        .push(s(&row, "name").to_string());
-    }
-    let mut leading: BTreeMap<(String, String), Vec<String>> = Default::default();
-    for row in rows(
-        db,
-        "SELECT m.name AS child,i.name AS indexed,p.name FROM sqlite_master m,pragma_index_list(m.name) i,pragma_index_info(i.name) p \
-         WHERE m.type='table' AND i.partial=0 ORDER BY m.name,i.name,p.seqno",
-        [],
-    )? {
-        leading
-            .entry((s(&row, "child").to_string(), s(&row, "indexed").to_string()))
-            .or_default()
-            .push(s(&row, "name").to_string());
-    }
-    let mut made = Vec::new();
-    for ((child, _), columns) in &keys {
-        let found = leading.iter().any(|((table, _), indexed)| {
-            table == child
-                && indexed
-                    .get(..columns.len())
-                    .is_some_and(|first| columns.iter().all(|c| first.contains(c)))
-        });
-        if found {
-            continue;
-        }
-        let name = format!("offboard_reference_{}", made.len());
-        let columns: Vec<String> = columns.iter().map(|c| quote(c)).collect();
-        db.execute_batch(&format!(
-            "CREATE INDEX {name} ON {}({})",
-            quote(child),
-            columns.join(",")
-        ))?;
-        made.push(name);
-    }
-    Ok(made)
 }
 
 /// [`scrub`] of a SQLite backup file, edited in place with
@@ -853,13 +725,7 @@ fn scrub_sqlite(
         }
         (meta.dev(), meta.ino())
     };
-    let lite = rusqlite::Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(crate::db::Error::from)?;
+    let mut db = sql::open_sqlite_backup(path).map_err(crate::deletion::failed)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -868,47 +734,35 @@ fn scrub_sqlite(
             return Err(changed());
         }
     }
-    let mut db = Connection::from_sqlite(lite, path);
-    db.busy_timeout(std::time::Duration::from_secs(10))?;
-    db.pragma_update(None, "foreign_keys", true)?;
-    db.pragma_update(None, "secure_delete", true)?;
     let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let held = held_in(&transaction, project, scope, &p.workspace)?;
+    let held = sql::held_in(&transaction, project, scope, &p.workspace)
+        .map_err(crate::deletion::failed)?;
     if held.foreign {
         return Err(changed());
     }
-    let indexes = index_references(&transaction)?;
+    let indexes = sql::index_references(&transaction).map_err(crate::deletion::failed)?;
     // The PR scratch copies first, then the project, as `project.delete`.
     let mut order = held.ids.clone();
     order.sort_by_key(|id| id == project);
     let mut receipts = Vec::with_capacity(order.len());
     for id in &order {
-        let receipt = crate::maintenance::delete_project(
+        receipts.push(crate::maintenance::delete_project(
             &transaction,
             p,
             id,
             json!({"offboarding": {"backup": relative}}),
             false,
             None,
-        )?;
-        receipts.push(json!({
-            "sequence": receipt["sequence"],
-            "digest": receipt["digest"],
-            "verified_local": receipt["verified_local"],
-        }));
+        )?);
     }
-    transaction.execute(
-        "UPDATE am_projection_cleanup SET state='paused',lease_token=NULL,lease_until=NULL WHERE state!='complete'",
-        [],
-    )?;
-    for index in &indexes {
-        transaction.execute_batch(&format!("DROP INDEX {index}"))?;
-    }
+    sql::pause_projection_cleanup(&transaction).map_err(crate::deletion::failed)?;
+    sql::drop_indexes(&transaction, &indexes).map_err(crate::deletion::failed)?;
     transaction.commit()?;
-    db.execute_batch("VACUUM;")?;
-    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-    let integrity: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-    let left = held_in(&db, project, scope, &p.workspace)?.ids.len();
+    let integrity = sql::compact_sqlite_backup(&db).map_err(crate::deletion::failed)?;
+    let left = sql::held_in(&db, project, scope, &p.workspace)
+        .map_err(crate::deletion::failed)?
+        .ids
+        .len();
     drop(db);
     let (after, bytes_after) = file_sha256(path)?;
     let verified =
@@ -923,7 +777,7 @@ fn scrub_sqlite(
         "other_projects_kept": held.others,
         "integrity": integrity,
         "verified": verified,
-        "receipts": receipts,
+        "receipts": scrub_receipts(&receipts),
     }))
 }
 
@@ -1043,10 +897,12 @@ mod tests {
         }
         store
             .transaction(|db| {
-                db.execute_batch(
-                    "DROP INDEX gf_edge_sources_edge; DROP INDEX repo_chunks_object;",
-                )?;
-                let made = index_references(db)?;
+                sql::drop_indexes(
+                    db,
+                    &["gf_edge_sources_edge".into(), "repo_chunks_object".into()],
+                )
+                .map_err(crate::deletion::failed)?;
+                let made = sql::index_references(db).map_err(crate::deletion::failed)?;
                 for (statement, columns) in [
                     (
                         "DELETE FROM gf_edge_sources WHERE edge_row_id=1",
@@ -1057,17 +913,18 @@ mod tests {
                         "repository_id=? AND sha256=?",
                     ),
                 ] {
-                    let plan = rows(db, &format!("EXPLAIN QUERY PLAN {statement}"), [])?;
-                    let detail = s(&plan[0], "detail").to_string();
+                    let detail =
+                        sql::plan_detail(db, statement).map_err(crate::deletion::failed)?;
                     assert!(
                         detail.contains("offboard_reference_") && detail.contains(columns),
                         "{detail}"
                     );
                 }
-                assert_eq!(index_references(db)?, Vec::<String>::new());
-                for name in made {
-                    db.execute_batch(&format!("DROP INDEX {name}"))?;
-                }
+                assert_eq!(
+                    sql::index_references(db).map_err(crate::deletion::failed)?,
+                    Vec::<String>::new()
+                );
+                sql::drop_indexes(db, &made).map_err(crate::deletion::failed)?;
                 Ok(())
             })
             .unwrap();

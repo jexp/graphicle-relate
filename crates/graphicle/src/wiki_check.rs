@@ -270,8 +270,9 @@ fn deterministic(
         LISTED,
     )?;
     let manifest = Manifest::load(dir)?;
-    let (memories, found, inputs) =
-        store.authorized_read(&session.workspace, &session.capability, "read", |db, p| {
+    let (memories, found, inputs) = store.read_as(
+        &crate::store::read_scope(&session.workspace, &session.capability, "read"),
+        |db, p| {
             let repository = crate::store::repo(db, p, &target.project)?;
             let memories = crate::memory::list(db, &repository, p, false)?;
             let found = project_wiki::wiki_areas(
@@ -284,7 +285,8 @@ fn deterministic(
             )?;
             let inputs = project_wiki::inputs(db, p, &target.project, &found.areas)?;
             Ok((memories, found, inputs))
-        })?;
+        },
+    )?;
     let full_stale: Vec<Value> = memories
         .into_iter()
         .filter(|m| m["state"] == "reviewed" && m["stale"] == true)
@@ -602,10 +604,12 @@ async fn model_pass(
         ));
     }
     let ratio = long_context::calibration(store, &name, &profile);
-    let heads = store.authorized_read(
-        &target.session.workspace,
-        &target.session.capability,
-        "read",
+    let heads = store.read_as(
+        &crate::store::read_scope(
+            &target.session.workspace,
+            &target.session.capability,
+            "read",
+        ),
         |db, p| {
             let repository = crate::store::repo(db, p, &target.project)?;
             crate::store::heads(db, s(&repository, "id"))

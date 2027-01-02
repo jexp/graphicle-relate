@@ -1,11 +1,13 @@
 //! Authorization-code connections with one-use state, PKCE and encrypted tokens.
-use crate::db::params;
 use crate::{
     Error, Result, digest, id, model, now,
-    store::{Store, authorize_hash, one, rows, s},
+    store::{Store, read_scope},
     string,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use graphicle_store::secrets::{
+    Authority, NewAccount, OAuthAccount, OAuthStore, PendingConnection, RotatedTokens, SecretStore,
+};
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,13 +27,19 @@ pub struct Provider {
     #[serde(default)]
     pub pkce: bool,
 }
+fn account_summary(account: &OAuthAccount) -> Value {
+    json!({"id":account.id,"provider":account.provider,"external_id":account.external_id,"email":account.email,"display_name":account.display_name,"expires_at":account.expires_at,"scopes":account.scopes,"state":account.state})
+}
+fn expiring(account: &OAuthAccount) -> bool {
+    account
+        .expires_at
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|at| at < chrono::Utc::now() + chrono::Duration::seconds(60))
+}
 const OAUTH_CONFIG_PREFIX: &str = "oauth-config:";
 
-fn providers_from_db(
-    store: &Store,
-    db: &crate::db::Connection,
-    workspace: &str,
-) -> Result<BTreeMap<String, Provider>> {
+fn providers(store: &Store, workspace: &str) -> Result<BTreeMap<String, Provider>> {
     let mut map = BTreeMap::new();
     let path = store.directory.join(format!("oauth-{workspace}.json"));
     if path.exists() {
@@ -45,17 +53,13 @@ fn providers_from_db(
         let legacy: BTreeMap<String, Provider> = serde_json::from_slice(&bytes)?;
         map.extend(legacy);
     }
-    for (name, value) in store.list_named_secrets(db, workspace, OAUTH_CONFIG_PREFIX)? {
+    for (name, value) in store.list_named_secrets(workspace, OAUTH_CONFIG_PREFIX)? {
         if let Some(provider_name) = name.strip_prefix(OAUTH_CONFIG_PREFIX) {
             let config: Provider = serde_json::from_str(&value)?;
             map.insert(provider_name.to_string(), config);
         }
     }
     Ok(map)
-}
-fn providers(store: &Store, workspace: &str) -> Result<BTreeMap<String, Provider>> {
-    let db = store.connect()?;
-    providers_from_db(store, &db, workspace)
 }
 /// The OAuth providers of the core's connectors; an installed extension's
 /// sources may use others (`extension::Source::oauth_provider`).
@@ -95,7 +99,7 @@ pub fn configure_with_hosted(
     args: &Value,
     hosted: bool,
 ) -> Result<Value> {
-    store.authorized_read(workspace, capability, "admin", |_, _| Ok(()))?;
+    store.read_as(&read_scope(workspace, capability, "admin"), |_, _| Ok(()))?;
     let name = string(args, "provider", 20)?;
     let config: Provider = serde_json::from_value(args["config"].clone())?;
     validate_with_hosted(name, &config, hosted)?;
@@ -103,21 +107,31 @@ pub fn configure_with_hosted(
         store.resolve_credential(workspace, reference)?;
     }
     let serialized = serde_json::to_string(&config)?;
-    store.authorized(workspace, capability, "admin", |db, _| {
-        store.upsert_named_secret_in_tx(
-            db,
-            workspace,
-            &format!("{OAUTH_CONFIG_PREFIX}{name}"),
-            &serialized,
-        )?;
-        Ok(json!({"configured": name}))
-    })
+    store.upsert_named_secret(
+        &store.authority(capability, "admin")?,
+        workspace,
+        &format!("{OAUTH_CONFIG_PREFIX}{name}"),
+        &serialized,
+    )?;
+    Ok(json!({"configured": name}))
 }
 pub fn status(store: &Store, workspace: &str, capability: &str) -> Result<Value> {
-    store.authorized_read(workspace,capability,"read",|db,p|{
-        let accounts=if p.permits("admin"){rows(db,"SELECT id,provider,external_id,email,display_name,expires_at,scopes,state FROM am_oauth_accounts WHERE workspace_id=? ORDER BY display_name",[workspace])?}else{vec![]};
-        Ok(json!({"providers":providers_from_db(store,db,workspace)?.keys().collect::<Vec<_>>(),"accounts":accounts}))
-    })
+    let admin = store.read_as(&read_scope(workspace, capability, "read"), |_, p| {
+        Ok(p.permits("admin"))
+    })?;
+    let accounts = if admin {
+        store
+            .vault()
+            .accounts(workspace)?
+            .iter()
+            .map(account_summary)
+            .collect()
+    } else {
+        vec![]
+    };
+    Ok(
+        json!({"providers":providers(store,workspace)?.keys().collect::<Vec<_>>(),"accounts":accounts}),
+    )
 }
 pub fn start(
     store: &Store,
@@ -136,7 +150,9 @@ pub fn start_with_initiator(
     redirect: &str,
     initiator_hash: Option<&str>,
 ) -> Result<Value> {
-    let principal = store.authorized_read(workspace, capability, "admin", |_, p| Ok(p.clone()))?;
+    let principal = store.read_as(&read_scope(workspace, capability, "admin"), |_, p| {
+        Ok(p.clone())
+    })?;
     let all = providers(store, workspace)?;
     let config = all
         .get(name)
@@ -164,20 +180,27 @@ pub fn start_with_initiator(
     )?;
     let expires = (chrono::Utc::now() + chrono::Duration::minutes(10))
         .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-    let tx_result = store.transaction(|db|{
-        authorize_hash(db,workspace,&principal.hash,"admin")?;
-        db.execute("DELETE FROM am_secrets WHERE id IN (SELECT verifier_secret FROM am_oauth_pending WHERE workspace_id=? AND (expires_at<? OR used=1))",params![workspace,now()])?;
-        db.execute("DELETE FROM am_oauth_pending WHERE workspace_id=? AND (expires_at<? OR used=1)",params![workspace,now()])?;
-        let count:i64=db.query_row("SELECT count(*) FROM am_oauth_pending WHERE workspace_id=?",[workspace],|r|r.get(0))?;
-        if count>=20{return Err(Error::bad("Too many pending connection requests; allow them to expire"));}
-        db.execute("INSERT INTO am_oauth_pending VALUES(?,?,?,?,?,?,?,0)",params![state_hash,workspace,principal.hash,name,redirect,secret,expires])?;Ok(())
-    });
-    if let Err(err) = tx_result {
-        let _ = store.transaction(|db| {
-            db.execute("DELETE FROM am_secrets WHERE id=?", [&secret])?;
-            Ok(())
-        });
-        return Err(err);
+    let request = PendingConnection {
+        state_hash,
+        workspace: workspace.to_string(),
+        principal_hash: principal.hash.clone(),
+        provider: name.to_string(),
+        redirect_uri: redirect.to_string(),
+        verifier_secret: secret.clone(),
+        expires_at: expires.clone(),
+    };
+    let by = Authority {
+        principal_hash: principal.hash.clone(),
+        permission: "admin".into(),
+    };
+    let begun = store.vault().begin(&by, &request, &now(), 20);
+    if !matches!(begun, Ok(true)) {
+        let _ = store.vault().delete(&[&secret]);
+    }
+    if !begun? {
+        return Err(Error::bad(
+            "Too many pending connection requests; allow them to expire",
+        ));
     }
     let mut url = model::checked_url_for(&config.authorization_url, hosted)?;
     {
@@ -302,20 +325,12 @@ pub async fn callback_with_initiator(
         let state_hash = state_hash.clone();
         let initiator_hash = initiator_hash.map(str::to_owned);
         crate::product::blocking(move || {
-            let preview = store.read(|db| {
-                let p = one(
-                    db,
-                    "SELECT * FROM am_oauth_pending WHERE state_hash=? AND provider=? AND used=0 AND expires_at>?",
-                    params![state_hash, name, now()],
-                )?
+            let preview = store
+                .vault()
+                .preview_pending("admin", &state_hash, &name, &now())?
                 .ok_or_else(|| Error::bad("Connection request expired or was already used"))?;
-                authorize_hash(db, s(&p, "workspace_id"), s(&p, "principal_hash"), "admin")?;
-                Ok(p)
-            })?;
-            let preview_ws = s(&preview, "workspace_id");
-            let bound: Value = serde_json::from_str(
-                &store.secret(preview_ws, s(&preview, "verifier_secret"))?,
-            )?;
+            let bound: Value =
+                serde_json::from_str(&store.secret(&preview.workspace, &preview.verifier_secret)?)?;
             let matches_initiator = match (
                 bound.get("initiator_hash").and_then(Value::as_str),
                 initiator_hash.as_deref(),
@@ -330,25 +345,11 @@ pub async fn callback_with_initiator(
             if !matches_initiator {
                 return Err(Error::denied());
             }
-            let pending = store.transaction(|db| {
-                let p = one(
-                    db,
-                    "SELECT * FROM am_oauth_pending WHERE state_hash=? AND provider=? AND used=0 AND expires_at>?",
-                    params![state_hash, name, now()],
-                )?
+            let pending = store
+                .vault()
+                .take_pending("admin", &state_hash, &name, &now())?
                 .ok_or_else(|| Error::bad("Connection request expired or was already used"))?;
-                authorize_hash(db, s(&p, "workspace_id"), s(&p, "principal_hash"), "admin")?;
-                let changed = db.execute(
-                    "UPDATE am_oauth_pending SET used=1 WHERE state_hash=? AND used=0",
-                    [&state_hash],
-                )?;
-                if changed != 1 {
-                    return Err(Error::bad("Connection request expired or was already used"));
-                }
-                Ok(p)
-            })?;
-            let workspace = s(&pending, "workspace_id");
-            let all = providers(&store, workspace)?;
+            let all = providers(&store, &pending.workspace)?;
             let config = all
                 .get(&name)
                 .cloned()
@@ -363,11 +364,11 @@ pub async fn callback_with_initiator(
         })
         .await?
     };
-    let workspace = s(&pending, "workspace_id");
+    let workspace = pending.workspace.as_str();
     let mut form = vec![
         ("grant_type".into(), "authorization_code".into()),
         ("code".into(), code.into()),
-        ("redirect_uri".into(), s(&pending, "redirect_uri").into()),
+        ("redirect_uri".into(), pending.redirect_uri.clone()),
     ];
     if config.pkce {
         form.push(("code_verifier".into(), verifier));
@@ -445,10 +446,7 @@ pub async fn callback_with_initiator(
             Some(s) => match store.save_secret(&workspace, &format!("{name}:refresh"), s) {
                 Ok(id) => Some(id),
                 Err(err) => {
-                    let _ = store.transaction(|db| {
-                        db.execute("DELETE FROM am_secrets WHERE id=?", [&token_secret])?;
-                        Ok(())
-                    });
+                    let _ = store.vault().delete(&[&token_secret]);
                     return Err(err);
                 }
             },
@@ -462,24 +460,39 @@ pub async fn callback_with_initiator(
                     .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
             });
         let identifier = id();
-        let result = store.transaction(|db|{
-            let principal=authorize_hash(db,&workspace,s(&pending,"principal_hash"),"admin")?;
-            db.execute("INSERT INTO am_oauth_accounts VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",params![identifier,workspace,name,external,email,display,token_secret,refresh_secret,expiry,token_metadata["scope"].as_str().unwrap_or(""),"active",now()])?;
-            db.execute("INSERT INTO am_provider_identities VALUES(?,?,?,?,?) ON CONFLICT(workspace_id,provider,external_id,credential_id) DO UPDATE SET verified_at=excluded.verified_at",params![workspace,name,external,principal.credential,now()])?;
-            db.execute("DELETE FROM am_oauth_pending WHERE state_hash=?",[&state_hash])?;
-            db.execute("DELETE FROM am_secrets WHERE id=?",[s(&pending,"verifier_secret")])?;
-            Ok(json!({"connected":true,"provider":name,"account_id":identifier,"display_name":display,"credential_ref":format!("oauth:{identifier}")}))
-        });
+        let result = store
+            .vault()
+            .connect(
+                &Authority {
+                    principal_hash: pending.principal_hash.clone(),
+                    permission: "admin".into(),
+                },
+                &workspace,
+                &NewAccount {
+                    id: identifier.clone(),
+                    provider: name.clone(),
+                    external_id: external,
+                    email,
+                    display_name: display.clone(),
+                    token_secret: token_secret.clone(),
+                    refresh_secret: refresh_secret.clone(),
+                    expires_at: expiry,
+                    scopes: token_metadata["scope"].as_str().unwrap_or("").to_string(),
+                },
+                &pending,
+                &now(),
+            )
+            .map_err(Error::from);
         if result.is_err() {
-            let _ = store.transaction(|db| {
-                db.execute(
-                    "DELETE FROM am_secrets WHERE id=? OR id=?",
-                    params![token_secret, refresh_secret],
-                )?;
-                Ok(())
-            });
+            let fresh: Vec<&str> = std::iter::once(token_secret.as_str())
+                .chain(refresh_secret.as_deref())
+                .collect();
+            let _ = store.vault().delete(&fresh);
         }
-        result
+        result?;
+        Ok(
+            json!({"connected":true,"provider":name,"account_id":identifier,"display_name":display,"credential_ref":format!("oauth:{identifier}")}),
+        )
     })
     .await
 }
@@ -495,7 +508,9 @@ pub async fn refresh(
         let workspace = workspace.to_owned();
         let capability = capability.to_owned();
         crate::product::blocking(move || {
-            store.authorized_read(&workspace, &capability, "admin", |_, p| Ok(p.hash.clone()))
+            store.read_as(&read_scope(&workspace, &capability, "admin"), |_, p| {
+                Ok(p.hash.clone())
+            })
         })
         .await?
     };
@@ -516,19 +531,24 @@ async fn refresh_as(
         let permission = permission.to_owned();
         let identifier = identifier.to_owned();
         crate::product::blocking(move || {
-            let account = store.read(|db| {
-                authorize_hash(db, &workspace, &principal, &permission)?;
-                one(
-                    db,
-                    "SELECT * FROM am_oauth_accounts WHERE workspace_id=? AND id=? AND state='active'",
-                    params![workspace, identifier],
-                )?
-                .ok_or_else(|| Error::bad("Account unavailable"))
-            })?;
-            let name = s(&account, "provider").to_owned();
+            let by = Authority {
+                principal_hash: principal,
+                permission,
+            };
+            let account = store
+                .vault()
+                .account_as(&by, &workspace, &identifier)?
+                .ok_or_else(|| Error::bad("Account unavailable"))?;
+            let name = account.provider.clone();
             let all = providers(&store, &workspace)?;
             let profile = profile_for(&all, &name)?.clone();
-            let refresh = store.secret(&workspace, s(&account, "refresh_secret"))?;
+            let refresh = store.secret(
+                &workspace,
+                account
+                    .refresh_secret
+                    .as_deref()
+                    .ok_or_else(|| Error::bad("Stored credential is unavailable"))?,
+            )?;
             Ok((account, name, profile, refresh))
         })
         .await?
@@ -568,22 +588,37 @@ async fn refresh_as(
                 (chrono::Utc::now() + chrono::Duration::seconds(n.min(31536000)))
                     .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
             });
-        let result=store.transaction(|db|{
-            authorize_hash(db,&workspace,&principal,&permission)?;
-            let changed=db.execute("UPDATE am_oauth_accounts SET token_secret=?,refresh_secret=coalesce(?,refresh_secret),expires_at=?,updated_at=? WHERE workspace_id=? AND id=? AND state='active' AND token_secret=?",params![access,renewed,expires,now(),workspace,identifier,s(&account,"token_secret")])?;
-            if changed!=1{return Err(Error::conflict("Account changed while refreshing"));}
-            db.execute("DELETE FROM am_secrets WHERE id=?",[s(&account,"token_secret")])?;
-            if renewed.is_some(){db.execute("DELETE FROM am_secrets WHERE id=?",[s(&account,"refresh_secret")])?;}
-            Ok(json!({"refreshed":true,"expires_at":expires}))
-        });
+        let by = Authority {
+            principal_hash: principal,
+            permission,
+        };
+        let result = store
+            .vault()
+            .rotate(
+                &by,
+                &workspace,
+                &identifier,
+                &account.token_secret,
+                &RotatedTokens {
+                    token_secret: access.clone(),
+                    refresh_secret: renewed.clone(),
+                    expires_at: expires.clone(),
+                },
+                &now(),
+            )
+            .map_err(Error::from)
+            .and_then(|rotated| {
+                if rotated {
+                    Ok(json!({"refreshed":true,"expires_at":expires}))
+                } else {
+                    Err(Error::conflict("Account changed while refreshing"))
+                }
+            });
         if result.is_err() {
-            store.transaction(|db| {
-                db.execute(
-                    "DELETE FROM am_secrets WHERE id=? OR id=?",
-                    params![access, renewed],
-                )?;
-                Ok(())
-            })?;
+            let fresh: Vec<&str> = std::iter::once(access.as_str())
+                .chain(renewed.as_deref())
+                .collect();
+            store.vault().delete(&fresh)?;
         }
         result
     })
@@ -608,23 +643,18 @@ pub(crate) async fn for_connector(
             let principal_hash = job.principal_hash.clone();
             let identifier = identifier.to_owned();
             crate::product::blocking(move || {
-                store.read(|db| {
-                    authorize_hash(db, &workspace, &principal_hash, "collect")?;
-                    one(
-                        db,
-                        "SELECT * FROM am_oauth_accounts WHERE workspace_id=? AND id=? AND state='active'",
-                        params![workspace, identifier],
-                    )?
+                let by = Authority {
+                    principal_hash,
+                    permission: "collect".into(),
+                };
+                store
+                    .vault()
+                    .account_as(&by, &workspace, &identifier)?
                     .ok_or_else(|| Error::bad("Connected account unavailable"))
-                })
             })
             .await?
         };
-        let expiring = account["expires_at"]
-            .as_str()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .is_some_and(|at| at < chrono::Utc::now() + chrono::Duration::seconds(60));
-        if expiring {
+        if expiring(&account) {
             refresh_as(
                 store,
                 client,
@@ -647,16 +677,16 @@ pub fn disconnect(
     capability: &str,
     identifier: &str,
 ) -> Result<Value> {
-    store.authorized(workspace,capability,"admin",|db,_|{
-        let account=one(db,"SELECT * FROM am_oauth_accounts WHERE workspace_id=? AND id=?",params![workspace,identifier])?.ok_or_else(||Error::bad("Account unavailable"))?;
-        let reference=format!("oauth:{identifier}");
-        let projects=rows(db,"SELECT repository_id FROM am_connectors WHERE credential_env=? AND repository_id IN (SELECT id FROM repo_projects WHERE workspace_id=?)",params![reference,workspace])?;
-        db.execute("UPDATE am_connectors SET state='paused',last_sync=NULL,generation=generation+1 WHERE credential_env=? AND repository_id IN (SELECT id FROM repo_projects WHERE workspace_id=?)",params![reference,workspace])?;
-        db.execute("DELETE FROM am_oauth_accounts WHERE id=?",[identifier])?;
-        db.execute("DELETE FROM am_secrets WHERE id IN (?,?)",params![s(&account,"token_secret"),s(&account,"refresh_secret")])?;
-        for p in projects{db.execute("DELETE FROM am_model_cache WHERE repository_id=?",[s(&p,"repository_id")])?;crate::store::invalidate(db,s(&p,"repository_id"))?;}
-        Ok(json!({"disconnected":true,"provider_token_revoked":false}))
-    })
+    let repositories = store
+        .vault()
+        .disconnect(
+            &store.authority(capability, "admin")?,
+            workspace,
+            identifier,
+        )?
+        .ok_or_else(|| Error::bad("Account unavailable"))?;
+    let _ = &repositories;
+    Ok(json!({"disconnected":true,"provider_token_revoked":false}))
 }
 pub async fn resources(
     store: &Store,
@@ -672,22 +702,16 @@ pub async fn resources(
         let token = token.to_owned();
         let account_id = account_id.to_owned();
         crate::product::blocking(move || {
-            store.authorized_read(&workspace, &token, "admin", |db, _| {
-                one(
-                    db,
-                    "SELECT * FROM am_oauth_accounts WHERE workspace_id=? AND id=? AND provider='atlassian' AND state='active'",
-                    params![workspace, account_id],
-                )?
+            store.read_as(&read_scope(&workspace, &token, "admin"), |_, _| Ok(()))?;
+            store
+                .vault()
+                .account(&workspace, &account_id, true)?
+                .filter(|account| account.provider == "atlassian")
                 .ok_or_else(|| Error::bad("Choose a connected Atlassian account"))
-            })
         })
         .await?
     };
-    if account["expires_at"]
-        .as_str()
-        .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-        .is_some_and(|at| at < chrono::Utc::now() + chrono::Duration::seconds(60))
-    {
+    if expiring(&account) {
         refresh(store, client, workspace, token, account_id).await?;
     }
     let (origin, bearer) = {
@@ -734,7 +758,7 @@ pub async fn resources(
     let workspace = workspace.to_owned();
     let token = token.to_owned();
     crate::product::blocking(move || {
-        store.authorized_read(&workspace, &token, "admin", |_, _| {
+        store.read_as(&read_scope(&workspace, &token, "admin"), |_, _| {
             Ok(json!({"sites":sites}))
         })
     })

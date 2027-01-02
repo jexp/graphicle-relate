@@ -24,9 +24,11 @@
 //! nothing. Sessions whose transcript is gone are never touched.
 use super::{Applied, released::ReleasedTurn, turn_id};
 use super::{Client, Kind, Session, Turn, clean, is_number, session_marker, turn_of};
-use crate::db::{Connection, params};
-use crate::store::{Store, one, rows, s, table_exists};
+use crate::db::Connection;
+use crate::store::{Store, s};
 use crate::{Error, Result, digest};
+use graphicle_store::capture::CaptureStore;
+use graphicle_store_sql::upgrade as sql;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -107,26 +109,14 @@ fn elsewhere(
     if keys.is_empty() {
         return Ok(found);
     }
-    for row in rows(
-        db,
-        "SELECT id FROM am_connector_docs WHERE connector_id=? AND substr(id,1,length(?2))=?2 ORDER BY id",
-        params![connector, format!("{}:", client.as_str())],
-    )? {
-        let id = s(&row, "id");
+    for held in sql::documents_with_metadata(db, connector, &format!("{}:", client.as_str()))? {
+        let id = s(&held, "id");
         let Some((_, other, key)) = turn_of(id) else {
             continue;
         };
         if other == session.session_id || !keys.contains(key) {
             continue;
         }
-        let Some(held) = one(
-            db,
-            "SELECT sha256,metadata FROM am_connector_docs WHERE connector_id=? AND id=?",
-            params![connector, id],
-        )?
-        else {
-            continue;
-        };
         let metadata = provider(s(&held, "metadata"));
         found.entry(key.to_string()).or_default().push(Held {
             id: id.to_string(),
@@ -153,11 +143,9 @@ fn numbered(
     session: &str,
 ) -> Result<Vec<Numbered>> {
     let mut found = Vec::new();
-    for row in rows(
-        db,
-        "SELECT id,metadata FROM am_connector_docs WHERE connector_id=? AND substr(id,1,length(?2))=?2 ORDER BY id",
-        params![connector, format!("{}:{session}:", client.as_str())],
-    )? {
+    for row in
+        sql::documents_with_metadata(db, connector, &format!("{}:{session}:", client.as_str()))?
+    {
         let Some((_, _, turn)) = turn_of(s(&row, "id")).filter(|(_, _, turn)| is_number(turn))
         else {
             continue;
@@ -174,17 +162,7 @@ fn numbered(
 }
 
 fn content(db: &Connection, connector: &str, id: &str) -> Result<Option<(String, String)>> {
-    Ok(one(
-        db,
-        "SELECT content,sha256 FROM am_connector_docs WHERE connector_id=? AND id=?",
-        params![connector, id],
-    )?
-    .map(|row| {
-        (
-            s(&row, "content").to_string(),
-            s(&row, "sha256").to_string(),
-        )
-    }))
+    Ok(sql::document_content(db, connector, id)?)
 }
 
 /// Whether a stored turn's text is this (cleaned) prompt and what answered
@@ -276,22 +254,14 @@ pub(super) fn plan(
         )?,
         ..Plan::default()
     };
-    let stored: BTreeMap<String, String> = rows(
-        db,
-        "SELECT id,sha256 FROM am_connector_docs WHERE connector_id=? AND substr(id,1,length(?2))=?2",
-        params![connector, format!("{}:{}:", client.as_str(), session.session_id)],
-    )?
-    .into_iter()
-    .map(|r| (s(&r, "id").to_string(), s(&r, "sha256").to_string()))
-    .collect();
-    let forgotten: BTreeSet<String> = rows(
-        db,
-        "SELECT id_hash FROM am_forgotten_sources WHERE connector_id=?",
-        [connector],
-    )?
-    .iter()
-    .map(|r| s(r, "id_hash").to_string())
-    .collect();
+    let stored: BTreeMap<String, String> = db
+        .documents_under(
+            connector,
+            &format!("{}:{}:", client.as_str(), session.session_id),
+        )?
+        .into_iter()
+        .collect();
+    let forgotten = sql::forgotten_hashes(db, connector)?;
     let gone = |id: &str| forgotten.contains(&crate::deletion::document_hash(connector, id));
     let held = elsewhere(db, connector, client, session)?;
     let mut parents = BTreeMap::new();
@@ -581,25 +551,6 @@ struct Citation {
     changed: bool,
 }
 
-/// The JSON columns that can name a turn, and whether what they hold must
-/// survive the turn. Tables with an id column of their own are in
-/// [`Mover::rekey`].
-const CITING: [(&str, &str, bool); 13] = [
-    ("repo_memories", "data", true),
-    ("repo_memory_revisions", "data", true),
-    ("am_claims", "data", true),
-    ("am_claim_events", "data", true),
-    ("am_entities", "data", false),
-    ("am_alias_proposals", "data", false),
-    ("am_preparation_steps", "data", false),
-    ("am_reports", "data", false),
-    ("am_communities", "data", false),
-    ("am_work_state", "fields", false),
-    ("gf_served", "served", false),
-    ("gf_outcomes", "targets", false),
-    ("am_jobs", "payload", false),
-];
-
 /// Where `id` stands in `text` as a whole id: `…:0001`, not `…:00012`.
 fn mentions<'t>(text: &'t str, id: &'t str) -> impl Iterator<Item = usize> + 't {
     text.match_indices(id).map(|(at, _)| at).filter(move |at| {
@@ -718,37 +669,17 @@ impl Mover<'_> {
     /// The values that name any captured turn of the connector, read once.
     fn citations(&mut self) -> Result<&mut Vec<Citation>> {
         if self.citations.is_none() {
-            let mut found = Vec::new();
-            let prefix = self.source("");
-            for (table, column, guarded) in CITING {
-                if !table_exists(self.db, table)? {
-                    continue;
-                }
-                let scope = match table {
-                    "repo_memory_revisions" => {
-                        "memory_id IN (SELECT id FROM repo_memories WHERE repository_id=?1)"
-                    }
-                    "am_jobs" => "repository_id=?1 AND state IN ('queued','retry','running')",
-                    _ => "repository_id=?1",
-                };
-                for row in rows(
-                    self.db,
-                    &format!(
-                        "SELECT rowid AS at,{column} AS value FROM {table} WHERE {scope} AND instr({column},?2)>0"
-                    ),
-                    params![self.repository, prefix],
-                )? {
-                    let text = s(&row, "value");
-                    found.push(Citation {
-                        table,
-                        column,
-                        rowid: row["at"].as_i64().unwrap_or_default(),
-                        value: serde_json::from_str(text).unwrap_or_else(|_| json!(text)),
-                        guarded,
-                        changed: false,
-                    });
-                }
-            }
+            let found = sql::citing_rows(self.db, self.repository, &self.source(""))?
+                .into_iter()
+                .map(|row| Citation {
+                    table: row.table,
+                    column: row.column,
+                    rowid: row.rowid,
+                    value: serde_json::from_str(&row.value).unwrap_or_else(|_| json!(row.value)),
+                    guarded: row.guarded,
+                    changed: false,
+                })
+                .collect();
             self.citations = Some(found);
         }
         Ok(self.citations.get_or_insert_default())
@@ -831,86 +762,39 @@ impl Mover<'_> {
     fn rekey(&mut self, old: &str, new: &str, same: Option<&str>) -> Result<()> {
         let db = self.db;
         let embedding = |identity: &str| format!("{}:{identity}", self.repository);
-        for row in rows(
-            db,
-            "SELECT rowid AS at,identity,model_key FROM am_vectors WHERE repository_id=? AND substr(identity,1,length(?2))=?2",
-            params![self.repository, format!("{old}:")],
-        )? {
-            let identity = s(&row, "identity");
-            if !is_number(&identity[old.len() + 1..]) {
-                continue;
-            }
-            let moved = format!("{new}{}", &identity[old.len()..]);
-            let free = same.is_some()
-                && one(
-                    db,
-                    "SELECT 1 AS yes FROM am_vectors WHERE repository_id=? AND identity=? AND model_key=?",
-                    params![self.repository, moved, s(&row, "model_key")],
-                )?
-                .is_none();
-            if free {
-                db.execute(
-                    "UPDATE am_vectors SET identity=? WHERE rowid=?",
-                    params![moved, row["at"].as_i64()],
-                )?;
-            } else {
-                db.execute("DELETE FROM am_vectors WHERE rowid=?", [row["at"].as_i64()])?;
-            }
-            // One passage can have a vector of each of several models.
-            let kind = crate::invalidation::EMBEDDING;
-            match same {
-                Some(_) => {
-                    self.rekey_artifact(kind, &embedding(identity), &embedding(&moved))?;
+        // One passage can have a vector of each of several models.
+        let vectors: BTreeMap<String, String> =
+            sql::rekey_vectors(db, self.repository, old, new, same.is_some(), is_number)?
+                .into_iter()
+                .map(|(identity, moved)| (embedding(&identity), embedding(&moved)))
+                .collect();
+        match same {
+            Some(_) => self.rekey_artifacts(crate::invalidation::EMBEDDING, vectors.into_iter())?,
+            None => {
+                for identity in vectors.keys() {
+                    self.drop_artifact(crate::invalidation::EMBEDDING, identity)?;
                 }
-                None => self.drop_artifact(kind, &embedding(identity))?,
             }
         }
-        let note = |source: &str| {
-            one(
-                db,
-                "SELECT 1 AS yes FROM am_observer_notes WHERE repository_id=? AND source_id=?",
-                params![self.repository, source],
-            )
-        };
         if let Some(document) = same
-            && note(old)?.is_some()
-            && note(new)?.is_none()
+            && sql::observer_note_exists(db, self.repository, old)?
+            && !sql::observer_note_exists(db, self.repository, new)?
         {
-            db.execute(
-                "UPDATE am_observer_notes SET source_id=?,source_version=? WHERE repository_id=? AND source_id=?",
-                params![new, self.version(document)?, self.repository, old],
-            )?;
+            sql::rename_observer_note(db, self.repository, old, new, &self.version(document)?)?;
             let artifact = |source: &str| format!("{}:{source}", self.repository);
-            self.rekey_artifact(crate::observer::NOTE, &artifact(old), &artifact(new))?;
+            self.rekey_artifacts(
+                crate::observer::NOTE,
+                [(artifact(old), artifact(new))].into_iter(),
+            )?;
         }
         crate::observer::forget_source(db, self.workspace, self.repository, old)?;
-        if same.is_some() {
-            db.execute(
-                "UPDATE am_document_reads SET source_id=?1 WHERE repository_id=?2 AND source_id=?3 AND NOT EXISTS (SELECT 1 FROM am_document_reads r WHERE r.repository_id=?2 AND r.source_id=?1 AND r.source_sha=am_document_reads.source_sha AND r.model_key=am_document_reads.model_key AND r.context_hash=am_document_reads.context_hash)",
-                params![new, self.repository, old],
-            )?;
-        }
-        db.execute(
-            "DELETE FROM am_document_reads WHERE repository_id=? AND source_id=?",
-            params![self.repository, old],
-        )?;
-        if !new.is_empty() {
-            db.execute(
-                "UPDATE gf_hints SET target=?1 WHERE repository_id=?2 AND target=?3 AND NOT EXISTS (SELECT 1 FROM gf_hints h WHERE h.repository_id=?2 AND h.target=?1 AND h.scope=gf_hints.scope)",
-                params![new, self.repository, old],
-            )?;
-            db.execute(
-                "UPDATE gf_dependencies SET source_id=?1 WHERE workspace=?2 AND source_id=?3 AND source_kind IN ('document','source') AND NOT EXISTS (SELECT 1 FROM gf_dependencies d WHERE d.workspace=?2 AND d.source_id=?1 AND d.source_kind=gf_dependencies.source_kind AND d.dependent_kind=gf_dependencies.dependent_kind AND d.dependent_id=gf_dependencies.dependent_id)",
-                params![new, self.workspace, old],
-            )?;
-        }
-        db.execute(
-            "DELETE FROM gf_hints WHERE repository_id=? AND target=?",
-            params![self.repository, old],
-        )?;
-        db.execute(
-            "DELETE FROM gf_dependencies WHERE workspace=? AND source_id=? AND source_kind IN ('document','source')",
-            params![self.workspace, old],
+        sql::move_source_rows(
+            db,
+            self.workspace,
+            self.repository,
+            old,
+            new,
+            same.is_some(),
         )?;
         for kind in [crate::invalidation::DOCUMENT, crate::invalidation::SOURCE] {
             let marker = |source: &str| crate::invalidation::incomplete_id(kind, source);
@@ -918,7 +802,7 @@ impl Mover<'_> {
             if new.is_empty() {
                 self.drop_artifact(incomplete, &marker(old))?;
             } else {
-                self.rekey_artifact(incomplete, &marker(old), &marker(new))?;
+                self.rekey_artifacts(incomplete, [(marker(old), marker(new))].into_iter())?;
             }
         }
         Ok(())
@@ -926,28 +810,25 @@ impl Mover<'_> {
 
     /// The version a listing gives the document (`memory::documents`).
     fn version(&self, document: &str) -> Result<String> {
-        let row = one(
-            self.db,
-            "SELECT sha256,metadata FROM am_connector_docs WHERE connector_id=? AND id=?",
-            params![self.connector, document],
-        )?
-        .ok_or_else(|| Error::bad("Source unavailable"))?;
+        let row = sql::document_digest_and_metadata(self.db, self.connector, document)?
+            .ok_or_else(|| Error::bad("Source unavailable"))?;
         let metadata: Value = serde_json::from_str(s(&row, "metadata")).unwrap_or_default();
         Ok(digest(
             &json!({"sha256":row["sha256"],"title":metadata["title"],"source_timestamp":metadata["source_timestamp"],"permissions":metadata["provider_permissions"]["principals"]}),
         ))
     }
 
-    fn rekey_artifact(&self, kind: &str, old: &str, new: &str) -> Result<()> {
-        self.db.execute(
-            "UPDATE gf_dependencies SET dependent_id=?1 WHERE workspace=?2 AND dependent_kind=?3 AND dependent_id=?4 AND NOT EXISTS (SELECT 1 FROM gf_dependencies d WHERE d.workspace=?2 AND d.dependent_kind=?3 AND d.dependent_id=?1)",
-            params![new, self.workspace, kind, old],
-        )?;
-        self.db.execute(
-            "UPDATE gf_stale SET id=?1 WHERE workspace=?2 AND kind=?3 AND id=?4 AND NOT EXISTS (SELECT 1 FROM gf_stale g WHERE g.workspace=?2 AND g.kind=?3 AND g.id=?1)",
-            params![new, self.workspace, kind, old],
-        )?;
-        self.drop_artifact(kind, old)
+    fn rekey_artifacts(
+        &self,
+        kind: &str,
+        renamed: impl Iterator<Item = (String, String)>,
+    ) -> Result<()> {
+        let renamed: Vec<(String, String)> = renamed.collect();
+        sql::rekey_artifacts(self.db, self.workspace, kind, &renamed)?;
+        for (old, _) in &renamed {
+            self.drop_artifact(kind, old)?;
+        }
+        Ok(())
     }
 
     fn drop_artifact(&self, kind: &str, id: &str) -> Result<()> {
@@ -959,47 +840,11 @@ impl Mover<'_> {
     /// Give `to` the earlier texts of `from`, with the times they were first
     /// stored: a deletion reaches what was derived since then.
     fn move_versions(&self, from: &str, to: &str) -> Result<()> {
-        for row in rows(
-            self.db,
-            "SELECT sha256,created_at FROM am_connector_versions WHERE connector_id=? AND id=?",
-            params![self.connector, from],
-        )? {
-            let sha = s(&row, "sha256");
-            let same = one(
-                self.db,
-                "SELECT created_at FROM am_connector_versions WHERE connector_id=? AND id=? AND sha256=?",
-                params![self.connector, to, sha],
-            )?;
-            match same {
-                None => self.db.execute(
-                    "UPDATE am_connector_versions SET id=? WHERE connector_id=? AND id=? AND sha256=?",
-                    params![to, self.connector, from, sha],
-                )?,
-                Some(same) if s(&same, "created_at") > s(&row, "created_at") => self.db.execute(
-                    "UPDATE am_connector_versions SET created_at=? WHERE connector_id=? AND id=? AND sha256=?",
-                    params![s(&row, "created_at"), self.connector, to, sha],
-                )?,
-                Some(_) => 0,
-            };
-        }
-        Ok(())
+        Ok(sql::move_versions(self.db, self.connector, from, to)?)
     }
 
     fn erase(&mut self, id: &str) -> Result<()> {
-        for table in [
-            "am_connector_docs",
-            "am_connector_versions",
-            "am_connector_stage",
-        ] {
-            self.db.execute(
-                &format!("DELETE FROM {table} WHERE connector_id=? AND id=?"),
-                params![self.connector, id],
-            )?;
-        }
-        self.db.execute(
-            "DELETE FROM am_source_permissions WHERE connector_id=? AND source_id=?",
-            params![self.connector, id],
-        )?;
+        sql::erase_document(self.db, self.connector, id)?;
         self.changed = true;
         Ok(())
     }
@@ -1007,12 +852,7 @@ impl Mover<'_> {
     /// Mark a stored turn as looked at, with the session it was copied from
     /// when the transcript shows one.
     fn keep(&self, id: &str, inherited: Option<&super::Inherited>) -> Result<()> {
-        let Some(row) = one(
-            self.db,
-            "SELECT metadata FROM am_connector_docs WHERE connector_id=? AND id=?",
-            params![self.connector, id],
-        )?
-        else {
+        let Some(row) = sql::document_digest_and_metadata(self.db, self.connector, id)? else {
             return Ok(());
         };
         let mut metadata: Value = serde_json::from_str(s(&row, "metadata")).unwrap_or_default();
@@ -1029,34 +869,29 @@ impl Mover<'_> {
                 metadata["provider_metadata"]["inherited_part"] = json!(true);
             }
         }
-        self.db.execute(
-            "UPDATE am_connector_docs SET metadata=? WHERE connector_id=? AND id=?",
-            params![metadata.to_string(), self.connector, id],
-        )?;
+        sql::set_document_metadata(self.db, self.connector, id, &metadata.to_string())?;
         Ok(())
     }
 
     /// Write the renamed values and drop what was computed over the sources
     /// as they were.
     fn finish(self) -> Result<()> {
-        for citation in self.citations.iter().flatten().filter(|c| c.changed) {
-            let text = match &citation.value {
-                Value::String(text) => text.clone(),
-                value => value.to_string(),
-            };
-            self.db.execute(
-                &format!(
-                    "UPDATE {} SET {}=? WHERE rowid=?",
-                    citation.table, citation.column
-                ),
-                params![text, citation.rowid],
-            )?;
-        }
+        let written: Vec<(&str, &str, i64, String)> = self
+            .citations
+            .iter()
+            .flatten()
+            .filter(|c| c.changed)
+            .map(|citation| {
+                let text = match &citation.value {
+                    Value::String(text) => text.clone(),
+                    value => value.to_string(),
+                };
+                (citation.table, citation.column, citation.rowid, text)
+            })
+            .collect();
+        sql::write_citations(self.db, &written)?;
         if self.changed {
-            self.db.execute(
-                "DELETE FROM am_model_cache WHERE repository_id=?",
-                [self.repository],
-            )?;
+            self.db.forget_model_cache(self.repository)?;
             crate::store::invalidate(self.db, self.repository)?;
         }
         Ok(())
@@ -1081,15 +916,14 @@ impl Store {
             let Some(connector) = super::find_connector(db, s(&repository, "id"))? else {
                 return Ok(None);
             };
-            let mut row = one(
-                db,
-                "SELECT id,config FROM am_connectors WHERE id=?",
-                [s(&connector, "id")],
-            )?;
-            if let Some(row) = &mut row {
-                crate::store::decode(row, "config")?;
-            }
-            Ok(row.filter(|row| {
+            let Some(mut row) =
+                graphicle_store_sql::connectors::connector_state(db, &connector.id)?
+            else {
+                return Ok(None);
+            };
+            crate::store::decode(&mut row, "config")?;
+            row["id"] = json!(connector.id);
+            Ok(Some(row).filter(|row| {
                 let since = state(&row["config"]);
                 since != "done"
                     && since
@@ -1113,12 +947,8 @@ impl Store {
             };
             let connector = s(&row, "id").to_string();
             let mut sessions = BTreeSet::new();
-            for id in rows(
-                db,
-                "SELECT id FROM am_connector_docs WHERE connector_id=? AND substr(id,1,length(?2))=?2",
-                params![connector, format!("{}:", client.as_str())],
-            )? {
-                if let Some((_, session, turn)) = turn_of(s(&id, "id"))
+            for (id, _) in db.documents_under(&connector, &format!("{}:", client.as_str()))? {
+                if let Some((_, session, turn)) = turn_of(&id)
                     && is_number(turn)
                 {
                     sessions.insert(session.to_string());
@@ -1128,9 +958,10 @@ impl Store {
                 true => json!("done"),
                 false => json!(crate::now()),
             };
-            db.execute(
-                "UPDATE am_connectors SET config=? WHERE id=?",
-                params![row["config"].to_string(), connector],
+            graphicle_store_sql::connectors::set_config(
+                db,
+                &connector,
+                &row["config"].to_string(),
             )?;
             Ok(sessions)
         })
@@ -1148,17 +979,15 @@ impl Store {
         self.authorized(workspace, token, "collect", |db, p| {
             let repository = crate::store::repo(db, p, repository)?;
             if let Some(connector) = super::find_connector(db, s(&repository, "id"))?
-                && let Some(mut row) = one(
-                    db,
-                    "SELECT config FROM am_connectors WHERE id=?",
-                    [s(&connector, "id")],
-                )?
+                && let Some(mut row) =
+                    graphicle_store_sql::connectors::connector_state(db, &connector.id)?
             {
                 crate::store::decode(&mut row, "config")?;
                 row["config"]["turn_upgrade"][client.as_str()] = json!("done");
-                db.execute(
-                    "UPDATE am_connectors SET config=? WHERE id=?",
-                    params![row["config"].to_string(), s(&connector, "id")],
+                graphicle_store_sql::connectors::set_config(
+                    db,
+                    &connector.id,
+                    &row["config"].to_string(),
                 )?;
             }
             Ok(())

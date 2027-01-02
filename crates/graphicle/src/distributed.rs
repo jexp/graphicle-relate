@@ -1,13 +1,14 @@
 //! Redis/Valkey inference dispatch. The coordinator alone owns sources, permissions and commits.
 //! Consumers receive bounded inference requests, never workspace capabilities or provider secrets.
-use crate::db::params;
 use crate::{
     Error, Result, digest, id,
     jobs::{self, Job, Worker},
     model,
-    store::{Store, decode, one, repo, s},
+    store::{Store, repo, s},
     string,
 };
+use graphicle_store::caches::VectorIndex;
+use graphicle_store::jobs::JobQueue;
 use redis::{
     AsyncCommands,
     streams::{StreamAutoClaimReply, StreamReadReply},
@@ -280,24 +281,22 @@ async fn may_store_results(
     })
 }
 pub fn configure(store: &Store, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-    store.authorized_read(workspace, token, "admin", |db, p| {
-        repo(db, p, string(args, "repository_id", 100)?)?;
-        Ok(())
-    })?;
+    store.read_as(
+        &crate::store::read_scope(workspace, token, "admin"),
+        |db, p| {
+            repo(db, p, string(args, "repository_id", 100)?)?;
+            Ok(())
+        },
+    )?;
     let queue: Queue = serde_json::from_value(args["config"].clone())?;
     let server = server_of(&queue)?;
     store.resolve_credential(workspace, &queue.credential_ref)?;
-    store.authorized(workspace, token, "admin", |db, p| {
+    store.write_as(&crate::store::read_scope(workspace, token, "admin"), |db, p| {
         let repository = repo(db, p, string(args, "repository_id", 100)?)?;
         let repo_id = s(&repository, "id").to_string();
         // Projects of one workspace may share a queue and its workers.
-        let mut stmt = db.prepare(
-            "SELECT b.config FROM am_backends b JOIN repo_projects r ON r.id=b.repository_id WHERE b.kind='redis' AND r.workspace_id<>?",
-        )?;
-        let mut existing = stmt.query([&p.workspace])?;
-        while let Some(row) = existing.next()? {
-            let cfg_str: String = row.get(0)?;
-            if let Ok(other) = serde_json::from_str::<Queue>(&cfg_str)
+        for config in db.foreign_backend_configs(&p.workspace, "redis")? {
+            if let Ok(other) = serde_json::from_str::<Queue>(&config)
                 && other.namespace.eq_ignore_ascii_case(&queue.namespace)
                 && server_of(&other).is_ok_and(|other| other == server)
             {
@@ -306,10 +305,7 @@ pub fn configure(store: &Store, workspace: &str, token: &str, args: &Value) -> R
                 ));
             }
         }
-        db.execute(
-            "INSERT INTO am_backends VALUES(?,?,?) ON CONFLICT(repository_id,kind) DO UPDATE SET config=excluded.config",
-            params![repo_id, "redis", serde_json::to_string(&queue)?],
-        )?;
+        db.set_backend_config(&repo_id, "redis", &serde_json::to_string(&queue)?)?;
         Ok(json!({"configured":true,"dispatch":"explicit per job","source_authority":"coordinator"}))
     })
 }
@@ -359,15 +355,11 @@ pub async fn generate(
     schema: &Value,
     output_limit: usize,
 ) -> Result<model::Reply> {
-    let queue: Queue = jobs::guarded_read(&worker.store, job, |db, _, _| {
-        let mut row = one(
-            db,
-            "SELECT config FROM am_backends WHERE repository_id=? AND kind='redis'",
-            [&job.repository],
-        )?
-        .ok_or_else(|| Error::bad("Configure a distributed queue for this project"))?;
-        decode(&mut row, "config")?;
-        Ok(serde_json::from_value(row["config"].clone())?)
+    let queue: Queue = jobs::read(&worker.store, job, |db, _, _| {
+        let config = db
+            .backend_config(&job.repository, "redis")?
+            .ok_or_else(|| Error::bad("Configure a distributed queue for this project"))?;
+        Ok(serde_json::from_str(&config)?)
     })?;
     let password = worker
         .store
@@ -454,7 +446,11 @@ pub async fn generate(
     let mut last_renewed = Instant::now();
     loop {
         let check = if last_renewed.elapsed() >= RENEW_INTERVAL {
-            let renewed = jobs::guarded(&worker.store, job, |db, _, _| jobs::renew(db, job));
+            let renewed = worker
+                .store
+                .job_queue()
+                .heartbeat(&job.id, jobs::leased_by(job))
+                .map_err(jobs::edge);
             if renewed.is_ok() {
                 last_renewed = Instant::now();
             }

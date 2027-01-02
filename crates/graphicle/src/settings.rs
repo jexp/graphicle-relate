@@ -2,7 +2,7 @@
 use crate::db::params;
 use crate::{
     Error, Result, model,
-    store::{Store, rows, s},
+    store::{Store, read_scope, rows, s},
     string,
 };
 use serde_json::{Value, json};
@@ -89,7 +89,7 @@ pub fn credential(
     store.resolve_credential(workspace, reference).map(Some)
 }
 pub fn status(store: &Store, workspace: &str, token: &str, base: &model::Config) -> Result<Value> {
-    store.authorized_read(workspace, token, "read", |_, _| Ok(()))?;
+    store.read_as(&read_scope(workspace, token, "read"), |_, _| Ok(()))?;
     let config = configuration(store, workspace, base)?;
     let mut value = config.status();
     for item in value["models"].as_array_mut().unwrap() {
@@ -116,7 +116,7 @@ pub fn configure_with_hosted(
     args: &Value,
     hosted: bool,
 ) -> Result<Value> {
-    store.authorized_read(workspace, token, "admin", |_, _| Ok(()))?;
+    store.read_as(&read_scope(workspace, token, "admin"), |_, _| Ok(()))?;
     let name = string(args, "name", 100)?;
     let profile: model::Profile = serde_json::from_value(args["profile"].clone())?;
     if profile.tokenizer.is_some() {
@@ -138,7 +138,7 @@ pub fn configure_with_hosted(
     if args["embedding"] == true && profile.protocol == "anthropic" {
         return Err(Error::bad("Use a separate provider for embeddings"));
     }
-    store.authorized(workspace,token,"admin",|db,_|{
+    store.write_as(&read_scope(workspace, token, "admin"),|db,_|{
         if args["default"]==true{db.execute("UPDATE am_model_profiles SET is_default=0 WHERE workspace_id=?",[workspace])?;}
         if args["embedding"]==true{db.execute("UPDATE am_model_profiles SET is_embedding=0 WHERE workspace_id=?",[workspace])?;}
         db.execute("INSERT INTO am_model_profiles VALUES(?,?,?,?,?) ON CONFLICT(workspace_id,name) DO UPDATE SET profile=excluded.profile,is_default=excluded.is_default,is_embedding=excluded.is_embedding",params![workspace,name,serde_json::to_string(&profile)?,args["default"]==true,args["embedding"]==true])?;

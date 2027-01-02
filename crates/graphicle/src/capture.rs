@@ -35,12 +35,14 @@
 //! Pausing it (`connector.state`) stops capture. Deleting it forgets every
 //! captured turn, but transcripts still on disk are captured again while the
 //! hooks stay installed — `session.forget` is the lasting way to forget.
-use crate::db::{Connection, params};
+use crate::db::Connection;
 use crate::{
     Error, Result, id, now,
-    store::{Store, decode, one, repo, s},
+    store::{Store, decode, repo, s},
 };
 use graphicle_memory::standing::quoted;
+use graphicle_store::capture::{CaptureConnector, CaptureStore};
+use graphicle_store_sql::connectors::connector_state;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1720,12 +1722,11 @@ pub(crate) fn document_session_marker(document: &str) -> Option<String> {
 }
 
 /// The repository's agent-sessions connector (`id`, `state`), if any.
-pub(crate) fn find_connector(db: &Connection, repository: &str) -> Result<Option<Value>> {
-    one(
-        db,
-        "SELECT id,state FROM am_connectors WHERE repository_id=? AND kind='jsonl' AND name=? ORDER BY created_at,id LIMIT 1",
-        params![repository, CONNECTOR_NAME],
-    )
+pub(crate) fn find_connector(
+    db: &Connection,
+    repository: &str,
+) -> Result<Option<CaptureConnector>> {
+    Ok(db.capture_connector(repository, CONNECTOR_NAME)?)
 }
 
 impl Store {
@@ -1738,28 +1739,28 @@ impl Store {
         token: &str,
         repository: &str,
     ) -> Result<(String, String)> {
-        self.authorized(workspace, token, "collect", |db, p| {
-            let repository = repo(db, p, repository)?;
-            let identifier = s(&repository, "id");
-            if let Some(row) = find_connector(db, identifier)? {
-                return Ok((s(&row, "id").to_string(), s(&row, "state").to_string()));
-            }
-            if !p.permits("admin") {
-                return Err(Error::denied());
-            }
-            let created = id();
-            db.execute(
-                "INSERT INTO am_connectors(id,repository_id,name,kind,config,credential_env,state,created_at) VALUES(?,?,?,'jsonl',?,NULL,'active',?)",
-                params![
-                    created,
+        self.write_as(
+            &crate::store::read_scope(workspace, token, "collect"),
+            |db, p| {
+                let repository = repo(db, p, repository)?;
+                let identifier = s(&repository, "id");
+                if let Some(row) = find_connector(db, identifier)? {
+                    return Ok((row.id, row.state));
+                }
+                if !p.permits("admin") {
+                    return Err(Error::denied());
+                }
+                let created = id();
+                db.add_capture_connector(
+                    &created,
                     identifier,
                     CONNECTOR_NAME,
-                    json!({"acl":{"workspace_readers":false,"credentials":[]}}).to_string(),
-                    now()
-                ],
-            )?;
-            Ok((created, "active".to_string()))
-        })
+                    &json!({"acl":{"workspace_readers":false,"credentials":[]}}).to_string(),
+                    &now(),
+                )?;
+                Ok((created, "active".to_string()))
+            },
+        )
     }
 
     /// Import the completed turns of one transcript that are not stored yet.
@@ -1868,12 +1869,8 @@ impl Store {
         if plan.pending || plan.copies {
             let settled = self.authorized(workspace, token, "collect", |db, p| {
                 let repository = repo(db, p, repository)?;
-                let mut sharing = one(
-                    db,
-                    "SELECT config FROM am_connectors WHERE id=?",
-                    [&connector],
-                )?
-                .ok_or_else(|| Error::bad("Connector unavailable"))?;
+                let mut sharing = connector_state(db, &connector)?
+                    .ok_or_else(|| Error::bad("Connector unavailable"))?;
                 decode(&mut sharing, "config")?;
                 if !crate::memory::acl_allows(&sharing["config"]["acl"], p) {
                     return Err(Error::denied());
@@ -1913,7 +1910,7 @@ impl Store {
             };
             Ok(upgrade::plan(
                 db,
-                s(&connector, "id"),
+                &connector.id,
                 client,
                 session,
                 &documents(client, session),
@@ -1941,7 +1938,7 @@ impl Store {
             let Some(connector) = find_connector(db, s(&repository, "id"))? else {
                 return Ok(json!({"sessions":[],"turns":[],"captured":false}));
             };
-            let prefix = format!("connector:{}:", s(&connector, "id"));
+            let prefix = format!("connector:{}:", connector.id);
             // Session, client, place, source id, entry. A turn's place is its
             // time, then its line in the transcript; its number for turns
             // stored by a release up to 0.1.28.
@@ -2059,7 +2056,7 @@ impl Store {
                 let connector = find_connector(db, s(&repository, "id"))?;
                 let mut turns: Vec<(String, String, String)> = Vec::new();
                 if let Some(connector) = connector {
-                    let prefix = format!("connector:{}:", s(&connector, "id"));
+                    let prefix = format!("connector:{}:", connector.id);
                     for doc in crate::memory::documents(db, &repository, p)? {
                         if s(&doc, "id").starts_with(&prefix) {
                             turns.push((

@@ -3,11 +3,8 @@
 //! when a document's provider permissions are missing, incomplete or older
 //! than the connector allows, for example in a store whose provider
 //! permissions no installed extension keeps current.
-use crate::db::{Connection, params};
-use crate::{
-    Result,
-    store::{Principal, rows, s},
-};
+use crate::db::Connection;
+use crate::{Result, store::Principal};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -31,36 +28,23 @@ impl ProviderMatcher {
                 domains: HashSet::new(),
             });
         }
-        let external_ids: HashSet<String> = rows(
+        let directory = graphicle_store_sql::secrets::provider_directory(
             db,
-            "SELECT external_id FROM am_provider_identities WHERE workspace_id=? AND provider=? AND credential_id=?",
-            params![workspace, provider, p.credential],
-        )?
-        .into_iter()
-        .map(|row| s(&row, "external_id").to_string())
-        .collect();
+            workspace,
+            provider,
+            &p.credential,
+        )?;
+        let external_ids: HashSet<String> = directory.identities.into_iter().collect();
         let mut emails = HashSet::new();
         let mut domains = HashSet::new();
-        if !external_ids.is_empty() {
-            let mut accounts = rows(
-                db,
-                "SELECT external_id,email FROM am_oauth_accounts WHERE workspace_id=? AND provider=? AND state='active'",
-                params![workspace, provider],
-            )?;
-            accounts.extend(rows(
-                db,
-                "SELECT external_id,email FROM am_provider_emails WHERE workspace_id=? AND provider=?",
-                params![workspace, provider],
-            )?);
-            for account in accounts {
-                if external_ids.contains(s(&account, "external_id")) {
-                    let email = s(&account, "email").to_lowercase();
-                    if !email.is_empty() {
-                        if let Some((_, domain)) = email.rsplit_once('@') {
-                            domains.insert(domain.to_string());
-                        }
-                        emails.insert(email);
+        for (external_id, email) in directory.accounts {
+            if external_ids.contains(&external_id) {
+                let email = email.unwrap_or_default().to_lowercase();
+                if !email.is_empty() {
+                    if let Some((_, domain)) = email.rsplit_once('@') {
+                        domains.insert(domain.to_string());
                     }
+                    emails.insert(email);
                 }
             }
         }
@@ -132,59 +116,33 @@ impl WorkspacePermissions {
                 by_provider: HashMap::new(),
             });
         }
-        let mut by_provider_ids: HashMap<String, HashSet<String>> = HashMap::new();
-        for row in rows(
-            db,
-            "SELECT provider,external_id FROM am_provider_identities WHERE workspace_id=? AND credential_id=?",
-            params![workspace, p.credential],
-        )? {
-            by_provider_ids
-                .entry(s(&row, "provider").to_string())
-                .or_default()
-                .insert(s(&row, "external_id").to_string());
-        }
-        let mut by_provider: HashMap<String, ProviderMatcher> = HashMap::new();
-        if !by_provider_ids.is_empty() {
-            let mut accounts = rows(
-                db,
-                "SELECT provider,external_id,email FROM am_oauth_accounts WHERE workspace_id=? AND state='active'",
-                [workspace],
-            )?;
-            accounts.extend(rows(
-                db,
-                "SELECT provider,external_id,email FROM am_provider_emails WHERE workspace_id=?",
-                [workspace],
-            )?);
-            let mut provider_emails: HashMap<String, (HashSet<String>, HashSet<String>)> =
-                HashMap::new();
-            for account in accounts {
-                let provider = s(&account, "provider");
-                if by_provider_ids
-                    .get(provider)
-                    .is_some_and(|ids| ids.contains(s(&account, "external_id")))
-                {
-                    let email = s(&account, "email").to_lowercase();
+        let mut by_provider = HashMap::new();
+        for (provider, directory) in
+            graphicle_store_sql::secrets::workspace_directories(db, workspace, &p.credential)?
+        {
+            let external_ids: HashSet<String> = directory.identities.into_iter().collect();
+            let mut emails = HashSet::new();
+            let mut domains = HashSet::new();
+            for (external_id, email) in directory.accounts {
+                if external_ids.contains(&external_id) {
+                    let email = email.unwrap_or_default().to_lowercase();
                     if !email.is_empty() {
-                        let entry = provider_emails.entry(provider.to_string()).or_default();
                         if let Some((_, domain)) = email.rsplit_once('@') {
-                            entry.1.insert(domain.to_string());
+                            domains.insert(domain.to_string());
                         }
-                        entry.0.insert(email);
+                        emails.insert(email);
                     }
                 }
             }
-            for (provider, external_ids) in by_provider_ids {
-                let (emails, domains) = provider_emails.remove(&provider).unwrap_or_default();
-                by_provider.insert(
-                    provider,
-                    ProviderMatcher {
-                        is_owner: false,
-                        external_ids,
-                        emails,
-                        domains,
-                    },
-                );
-            }
+            by_provider.insert(
+                provider,
+                ProviderMatcher {
+                    is_owner: false,
+                    external_ids,
+                    emails,
+                    domains,
+                },
+            );
         }
         Ok(Self {
             is_owner: false,

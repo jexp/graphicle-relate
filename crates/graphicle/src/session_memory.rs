@@ -19,10 +19,10 @@
 //! to check that it applies. Nothing here calls a model, stores text or stops
 //! a tool.
 use crate::capture::{self, Applied};
-use crate::db::params;
 use crate::model::SessionMemorySettings;
 use crate::store::{Store, s};
 use crate::{Result, claim_targets, local, memory, structured_memory};
+use graphicle_store::symbols::RetrievalFacts;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -384,12 +384,7 @@ fn current(store: &Store, session: &local::Session, project: &str) -> Result<Vec
     store.authorized_read(&session.workspace, &session.capability, "read", |db, p| {
         let repository = crate::store::repo(db, p, project)?;
         // Most projects hold none; then their sources are not read either.
-        let any: i64 = db.query_row(
-            "SELECT count(*) FROM repo_memories WHERE repository_id=? AND state='reviewed' AND memory_namespace IS NOT DISTINCT FROM ?",
-            params![project, p.memory_scope().bind()],
-            |row| row.get(0),
-        )?;
-        if any == 0 {
+        if !db.has_reviewed_memory(project, p.memory_scope().bind())? {
             return Ok(Vec::new());
         }
         let at = chrono::Utc::now();

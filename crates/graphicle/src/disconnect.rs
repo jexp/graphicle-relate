@@ -967,50 +967,8 @@ pub fn uninstall(
 fn server_name() -> String {
     crate::db::Settings::from_environment()
         .ok()
-        .and_then(|settings| described_server(&settings.url))
+        .and_then(|settings| graphicle_store_sql::db::described_server(&settings.url))
         .unwrap_or_else(|| "of GRAPHICLE_DATABASE_URL".into())
-}
-
-fn described_server(url: &str) -> Option<String> {
-    // The driver does not know the two modes that check the certificate.
-    let url = url
-        .replace("sslmode=verify-full", "sslmode=require")
-        .replace("sslmode=verify-ca", "sslmode=require");
-    let config: postgres::Config = url.parse().ok()?;
-    let mut hosts: Vec<String> = config
-        .get_hosts()
-        .iter()
-        .map(|host| match host {
-            postgres::config::Host::Tcp(name) => name.clone(),
-            #[cfg(unix)]
-            postgres::config::Host::Unix(folder) => folder.display().to_string(),
-        })
-        .collect();
-    if hosts.is_empty() {
-        hosts = config
-            .get_hostaddrs()
-            .iter()
-            .map(|ip| ip.to_string())
-            .collect();
-    }
-    let ports = config.get_ports();
-    let hosts: Vec<String> = hosts
-        .iter()
-        .enumerate()
-        .map(|(i, host)| match ports.get(i).or(ports.first()) {
-            Some(port) => format!("{host} port {port}"),
-            None => host.clone(),
-        })
-        .collect();
-    let host = if hosts.is_empty() {
-        "localhost".to_string()
-    } else {
-        hosts.join(", ")
-    };
-    Some(match config.get_dbname() {
-        Some(database) => format!("{host} (database {database})"),
-        None => host,
-    })
 }
 
 /// The data folder to delete, checked to be one; `None` when there is none.
@@ -1159,7 +1117,7 @@ mod tests {
 
     #[test]
     fn a_server_is_described_without_its_user_and_password() {
-        let named = |url: &str| described_server(url).unwrap();
+        let named = |url: &str| graphicle_store_sql::db::described_server(url).unwrap();
         assert_eq!(
             named("postgresql://ann:s3cret@db.example.com:6432/team?sslmode=verify-full"),
             "db.example.com port 6432 (database team)"

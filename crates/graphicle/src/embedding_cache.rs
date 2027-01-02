@@ -18,14 +18,14 @@
 //! same namespace name. Deleting a namespace deletes its key space
 //! ([`forget_namespace`]), and forgetting a source deletes the entries of its
 //! texts ([`forget_texts`]).
-use crate::db::{Connection, OptionalExtension, params, types::ValueRef};
+use crate::db::Connection;
 use crate::memory_scope::MemoryScope;
 use crate::platform::CanonicalExt;
 use crate::{Error, Result};
+use graphicle_store::caches::EmbeddingCache;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::time::Duration;
 
 pub const ENV: &str = "GRAPHICLE_EMBEDDING_CACHE";
 
@@ -76,44 +76,7 @@ impl Cache {
         // GRAPHICLE_DATABASE_URL a schema of the store's database
         // ([`crate::db`]) that the file names.
         let db = crate::db::Database::for_file(&path, true)?.connect()?;
-        // Several embedding jobs may share one cache; writes are short.
-        db.busy_timeout(Duration::from_secs(60))?;
-        if db.engine() == crate::db::Engine::Sqlite {
-            db.pragma_update(None, "journal_mode", "WAL")?;
-            db.pragma_update(None, "secure_delete", true)?;
-            let exists: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='am_embedding_cache')",
-                [],
-                |r| r.get(0),
-            )?;
-            if !exists {
-                db.execute_batch(
-                    "CREATE TABLE IF NOT EXISTS am_embedding_cache(
-                        model_key TEXT NOT NULL,
-                        text_sha256 TEXT NOT NULL,
-                        vector BLOB NOT NULL,
-                        PRIMARY KEY(model_key, text_sha256)
-                    ) WITHOUT ROWID",
-                )?;
-            }
-        } else if !db.database().embedding_cache_ready() {
-            let exists: bool = db.query_row(
-                "SELECT to_regclass(format('%I.am_embedding_cache', current_schema())) IS NOT NULL",
-                [],
-                |r| r.get(0),
-            )?;
-            if !exists {
-                db.execute_batch(
-                    "CREATE TABLE IF NOT EXISTS am_embedding_cache(
-                        model_key TEXT NOT NULL,
-                        text_sha256 TEXT NOT NULL,
-                        vector BLOB NOT NULL,
-                        PRIMARY KEY(model_key, text_sha256)
-                    ) WITHOUT ROWID",
-                )?;
-            }
-            db.database().mark_embedding_cache_ready();
-        }
+        db.open_cache()?;
         Ok(Self {
             db,
             namespace: format!("passage:{model_key}"),
@@ -158,19 +121,8 @@ impl Cache {
     /// [`Self::get`] for a memory passage of `memory` (`None`: a source
     /// passage).
     pub fn get_in(&self, memory: Option<&MemoryScope>, text: &str) -> Result<Option<Vec<f64>>> {
-        let vector = self
-            .db
-            .prepare_cached(
-                "SELECT vector FROM am_embedding_cache WHERE model_key=? AND text_sha256=?",
-            )?
-            .query_row(params![self.space(memory)?.as_ref(), sha(text)], |row| {
-                Ok(match row.get_ref(0)? {
-                    ValueRef::Blob(blob) => decode(blob),
-                    _ => None,
-                })
-            })
-            .optional()?;
-        Ok(vector.flatten())
+        let vectors = self.db.vectors(&self.space(memory)?, &[sha(text)])?;
+        Ok(vectors.into_iter().next().flatten())
     }
 
     /// Record vectors for texts; an existing entry is kept.
@@ -185,77 +137,27 @@ impl Cache {
         memory: Option<&MemoryScope>,
         entries: impl IntoIterator<Item = (&'a str, &'a [f64])>,
     ) -> Result<()> {
-        let space = self.space(memory)?;
-        let tx = self.db.unchecked_transaction()?;
-        {
-            let mut insert = tx.prepare_cached(
-                "INSERT INTO am_embedding_cache VALUES(?,?,?) ON CONFLICT DO NOTHING",
-            )?;
-            for (text, vector) in entries {
-                if vector.is_empty() || !vector.iter().all(|x| x.is_finite()) {
-                    continue;
-                }
-                insert.execute(params![space.as_ref(), sha(text), encode(vector)])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
+        let entries: Vec<(String, Vec<f64>)> = entries
+            .into_iter()
+            .map(|(text, vector)| (sha(text), vector.to_vec()))
+            .collect();
+        Ok(self.db.put_vectors(&self.space(memory)?, &entries)?)
     }
 
     /// Delete, from this cache's file, every entry of `workspace`'s
     /// `namespace` under any model key: the memory passages it embedded.
     /// Returns how many entries were removed.
     pub fn forget_in(&self, workspace: &str, namespace: &str) -> Result<usize> {
-        let suffix = namespace_suffix(workspace, namespace);
-        let removed = self.db.execute(
-            "DELETE FROM am_embedding_cache WHERE substr(model_key,1,8)='passage:' AND length(model_key)>length(CAST(?1 AS TEXT)) AND substr(model_key,length(model_key)-length(CAST(?1 AS TEXT))+1)=CAST(?1 AS TEXT)",
-            params![suffix],
-        )?;
-        self.flush(removed);
-        Ok(removed)
+        Ok(self
+            .db
+            .forget_spaces_ending(&namespace_suffix(workspace, namespace))?)
     }
 
     /// Delete the entries of these texts ([`text_key`]) under every model
     /// key and in every key space: the texts were forgotten, whoever embedded
     /// them. Returns how many entries were removed.
     pub fn forget_texts(&self, texts: &BTreeSet<String>) -> Result<usize> {
-        if texts.is_empty() {
-            return Ok(0);
-        }
-        // The key spaces, one index seek each: a scan would read every vector.
-        let mut spaces = Vec::new();
-        let mut after = String::new();
-        while let Some(space) = self.db.query_row(
-            "SELECT min(model_key) FROM am_embedding_cache WHERE model_key>?",
-            [&after],
-            |row| row.get::<_, Option<String>>(0),
-        )? {
-            after.clone_from(&space);
-            spaces.push(space);
-        }
-        let tx = self.db.unchecked_transaction()?;
-        let mut removed = 0;
-        for space in &spaces {
-            for text in texts {
-                removed += tx.execute(
-                    "DELETE FROM am_embedding_cache WHERE model_key=? AND text_sha256=?",
-                    params![space, text],
-                )?;
-            }
-        }
-        tx.commit()?;
-        self.flush(removed);
-        Ok(removed)
-    }
-
-    /// After `removed` entries were deleted: flush their pages' prior images
-    /// out of the SQLite WAL file.
-    fn flush(&self, removed: usize) {
-        if removed > 0 && self.db.engine() == crate::db::Engine::Sqlite {
-            let _ = self
-                .db
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
-        }
+        Ok(self.db.forget_texts(texts)?)
     }
 }
 
@@ -378,24 +280,6 @@ fn sha(text: &str) -> String {
     graphicle_memory::text::sha256(text.as_bytes())
 }
 
-fn encode(vector: &[f64]) -> Vec<u8> {
-    vector.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-
-fn decode(blob: &[u8]) -> Option<Vec<f64>> {
-    if blob.is_empty() || !blob.len().is_multiple_of(8) {
-        return None;
-    }
-    // The length is a multiple of 8, so there is no remainder.
-    let vector: Vec<f64> = blob
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|bytes| f64::from_le_bytes(*bytes))
-        .collect();
-    vector.iter().all(|x| x.is_finite()).then_some(vector)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,8 +312,6 @@ mod tests {
             .unwrap();
         assert_eq!(cache.get("nan").unwrap(), None);
         assert_eq!(cache.get("empty").unwrap(), None);
-        assert_eq!(decode(&[0u8; 7]), None);
-        assert_eq!(decode(&f64::INFINITY.to_le_bytes()), None);
     }
 
     /// Whether another process sees a read lock on byte `offset` of `path`.
